@@ -101,9 +101,117 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-_UPDATE_RESERVED_NAMES = {"manifest.json"}
+_UPDATE_RESERVED_NAMES = {"manifest.json", "delta_meta.json"}
 _UPDATE_ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_MPUPDATE_VERSION_RE = re.compile(
+    r"^MP2027_Manager-((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\.mpupdate$",
+    re.IGNORECASE,
+)
+
+
+def _version_tuple(value: str) -> tuple[int, int, int]:
+    match = _SEMVER.fullmatch(str(value))
+    if not match:
+        raise ValueError(f"Phiên bản không đúng dạng x.y.z: {value}")
+    return tuple(int(part) for part in match.groups())
+
+
+def _base_inventory_from_source(base_source: str | os.PathLike[str]) -> tuple[str, dict[str, tuple[str, int]]]:
+    """Read (base_version, {relative_path: (sha256, size)}) from a prior .mpupdate or apps/<ver> dir."""
+    source = Path(base_source).resolve()
+    if source.is_file() and source.suffix.casefold() == ".mpupdate":
+        with zipfile.ZipFile(source, "r") as archive:
+            manifest = json.loads(archive.read("manifest.json").decode("utf-8-sig"))
+        base_version = str(manifest.get("version", "")).strip()
+        _version_tuple(base_version)
+        files = manifest.get("files")
+        if not isinstance(files, list) or not files:
+            raise ValueError(f"Gói nền thiếu danh sách files hợp lệ: {source}")
+        return base_version, {
+            str(item["path"]).replace("\\", "/"): (str(item["sha256"]).lower(), int(item["size"]))
+            for item in files
+        }
+    if source.is_dir():
+        manifest_path = source / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Thư mục nền thiếu manifest.json: {source}")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        base_version = str(manifest.get("version", "")).strip()
+        _version_tuple(base_version)
+        files = manifest.get("files")
+        if isinstance(files, list) and files:
+            return base_version, {
+                str(item["path"]).replace("\\", "/"): (str(item["sha256"]).lower(), int(item["size"]))
+                for item in files
+            }
+        # Initial-install bundles omit `files` in manifest.json; compute directly from disk.
+        computed: dict[str, tuple[str, int]] = {}
+        for path in sorted(source.rglob("*"), key=lambda item: item.relative_to(source).as_posix()):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(source).as_posix()
+            if rel in _UPDATE_RESERVED_NAMES:
+                continue
+            computed[rel] = (_sha256(path), path.stat().st_size)
+        return base_version, computed
+    raise FileNotFoundError(f"Không tìm thấy nguồn nền .mpupdate hoặc thư mục phiên bản: {source}")
+
+
+def discover_prior_update_packages(
+    search_dirs: list[str | os.PathLike[str]],
+    *,
+    target_version: str,
+    max_bases: int = 3,
+) -> list[Path]:
+    """Return up to ``max_bases`` newest prior full .mpupdate archives strictly older than target_version."""
+    if max_bases <= 0:
+        return []
+    target_tuple = _version_tuple(target_version)
+    by_version: dict[tuple[int, int, int], Path] = {}
+    for raw_dir in search_dirs:
+        directory = Path(raw_dir).expanduser()
+        if not directory.is_dir():
+            continue
+        for candidate in sorted(directory.glob("MP2027_Manager-*.mpupdate")):
+            if not candidate.is_file():
+                continue
+            match = _MPUPDATE_VERSION_RE.fullmatch(candidate.name)
+            if not match:
+                continue
+            ver_tuple = _version_tuple(match.group(1))
+            if ver_tuple >= target_tuple:
+                continue
+            by_version.setdefault(ver_tuple, candidate.resolve())
+    selected = sorted(by_version.items(), key=lambda pair: pair[0], reverse=True)[:max_bases]
+    return [path for _, path in selected]
+
+
+def _copy_artifact_checked(source: Path, destination: Path) -> tuple[str, int]:
+    """Copy artifact atomically via .part with anti-overwrite hash guard."""
+    source_sha = _sha256(source)
+    source_size = source.stat().st_size
+    if destination.exists():
+        if not destination.is_file():
+            raise RuntimeError(f"Đường dẫn đích không phải tệp hợp lệ: {destination}")
+        existing_sha = _sha256(destination)
+        if existing_sha == source_sha and destination.stat().st_size == source_size:
+            return existing_sha, source_size
+        raise RuntimeError(
+            f"Từ chối ghi đè artifact cùng tên nhưng khác SHA-256 tại {destination} "
+            f"(đích={existing_sha}, mới={source_sha})."
+        )
+    part_path = destination.with_name(f"{destination.name}.part")
+    part_path.unlink(missing_ok=True)
+    try:
+        shutil.copyfile(source, part_path)
+        if _sha256(part_path) != source_sha or part_path.stat().st_size != source_size:
+            raise RuntimeError(f"SHA-256 hoặc dung lượng sau khi copy không khớp: {destination.name}")
+        os.replace(part_path, destination)
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+    return _sha256(destination), destination.stat().st_size
 
 
 def _update_zip_info(relative_path: str) -> zipfile.ZipInfo:
@@ -246,6 +354,123 @@ def build_hash_checked_update(
     return output
 
 
+def build_delta_update(
+    app_dist: str | os.PathLike[str],
+    base_source: str | os.PathLike[str],
+    output_path: str | os.PathLike[str] | None = None,
+    *,
+    min_app_version: str,
+    release_path: str | os.PathLike[str] = PROJECT_ROOT / "release.json",
+    database_schema: int | None = None,
+) -> dict[str, object]:
+    """Build a deterministic .mpdelta package containing only files added or changed from base_source."""
+    from src.db.migrations import CURRENT_SCHEMA_VERSION
+    from src.services.update_security import (
+        MAX_ARTIFACT_BYTES,
+        MAX_MANIFEST_BYTES,
+        canonical_json_bytes,
+    )
+
+    release = json.loads(Path(release_path).read_text(encoding="utf-8-sig"))
+    version = str(release.get("version", ""))
+    if not _SEMVER.fullmatch(version) or not _SEMVER.fullmatch(str(min_app_version)):
+        raise ValueError("Phiên bản release và min_app_version phải có dạng x.y.z.")
+    schema = CURRENT_SCHEMA_VERSION if database_schema is None else database_schema
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema < 1:
+        raise ValueError("database_schema phải là số nguyên dương.")
+
+    base_version, base_files = _base_inventory_from_source(base_source)
+    if _version_tuple(base_version) >= _version_tuple(version):
+        raise ValueError(f"Phiên bản nền delta ({base_version}) phải cũ hơn phiên bản đích ({version}).")
+
+    root = Path(app_dist).resolve()
+    output = (
+        Path(output_path).resolve()
+        if output_path is not None
+        else (PROJECT_ROOT / "release_artifacts" / f"MP2027_Manager-{base_version}_to_{version}.mpdelta").resolve()
+    )
+    if output.suffix.casefold() != ".mpdelta":
+        raise ValueError("Tệp đầu ra delta phải có đuôi .mpdelta.")
+    if output == root or root in output.parents:
+        raise ValueError("Tệp .mpdelta phải nằm ngoài thư mục app dist.")
+
+    inventory = _application_inventory(root)
+    entrypoint = "MP2027_Portable.exe"
+    if entrypoint not in {str(item["path"]) for item in inventory}:
+        raise FileNotFoundError(f"App dist thiếu entrypoint bắt buộc: {entrypoint}")
+    manifest = {
+        "schema": 1,
+        "kind": "application",
+        "id": "MP2027_Manager",
+        "version": version,
+        "min_app_version": str(min_app_version),
+        "database_schema": schema,
+        "health_check": "--health-check",
+        "entrypoint": entrypoint,
+        "files": inventory,
+    }
+    manifest_bytes = canonical_json_bytes(manifest)
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError(
+            f"Tệp kê khai cập nhật có kích thước {len(manifest_bytes):,} byte, vượt giới hạn "
+            f"{MAX_MANIFEST_BYTES:,} byte."
+        )
+
+    delta_files: list[str] = []
+    unchanged_count = 0
+    delta_raw_bytes = 0
+    for entry in inventory:
+        relative = str(entry["path"])
+        target_sig = (str(entry["sha256"]).lower(), int(entry["size"]))
+        if base_files.get(relative) == target_sig:
+            unchanged_count += 1
+        else:
+            delta_files.append(relative)
+            delta_raw_bytes += int(entry["size"])
+
+    delta_meta = {
+        "schema": 1,
+        "package_type": "delta",
+        "base_version": base_version,
+        "target_version": version,
+        "delta_files": delta_files,
+        "unchanged_file_count": unchanged_count,
+    }
+    delta_meta_bytes = canonical_json_bytes(delta_meta)
+    if len(delta_meta_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError("Siêu dữ liệu delta_meta.json vượt quá giới hạn dung lượng cho phép.")
+    if delta_raw_bytes + len(manifest_bytes) + len(delta_meta_bytes) > MAX_ARTIFACT_BYTES:
+        raise ValueError("Gói cập nhật delta vượt quá giới hạn dung lượng giải nén cho phép.")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_suffix(output.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(temporary, "w", allowZip64=True) as archive:
+            archive.writestr(_update_zip_info("manifest.json"), manifest_bytes)
+            archive.writestr(_update_zip_info("delta_meta.json"), delta_meta_bytes)
+            for relative in delta_files:
+                source = root / Path(relative)
+                with source.open("rb") as input_file, archive.open(
+                    _update_zip_info(relative), "w", force_zip64=True
+                ) as output_file:
+                    shutil.copyfileobj(input_file, output_file, length=1024 * 1024)
+        os.replace(temporary, output)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+    return {
+        "base_version": base_version,
+        "package": output.name,
+        "path": str(output),
+        "sha256": _sha256(output),
+        "size": output.stat().st_size,
+        "changed_files": len(delta_files),
+        "unchanged_files": unchanged_count,
+    }
+
+
 def publish_update(
     package_path: str | os.PathLike[str],
     publish_dir: str | os.PathLike[str],
@@ -253,8 +478,9 @@ def publish_update(
     channel: str,
     version: str,
     notes: str = "",
+    delta_packages: list[dict[str, object]] | None = None,
 ) -> tuple[Path, Path]:
-    """Publish package first and latest.json last so clients never see a partial release."""
+    """Publish deltas + full package + deltas.json first, and latest.json last (7-key strict schema)."""
     package = Path(package_path).resolve()
     target_dir = Path(publish_dir).expanduser().resolve()
     if not package.is_file() or package.suffix.casefold() != ".mpupdate":
@@ -267,23 +493,56 @@ def publish_update(
         raise ValueError("Ghi chú phát hành không hợp lệ hoặc quá dài.")
     target_dir.mkdir(parents=True, exist_ok=True)
     published_package = target_dir / package.name
-    package_part = target_dir / f"{package.name}.part"
     catalog = target_dir / "latest.json"
     catalog_part = target_dir / "latest.json.part"
-    package_part.unlink(missing_ok=True)
+    deltas_catalog = target_dir / "deltas.json"
+    deltas_catalog_part = target_dir / "deltas.json.part"
     catalog_part.unlink(missing_ok=True)
+    deltas_catalog_part.unlink(missing_ok=True)
     try:
-        shutil.copyfile(package, package_part)
-        if _sha256(package_part) != _sha256(package):
-            raise RuntimeError("SHA-256 của gói sau khi copy không khớp.")
-        os.replace(package_part, published_package)
+        published_deltas: dict[str, dict[str, object]] = {}
+        for item in delta_packages or ():
+            base_version = str(item.get("base_version", "")).strip()
+            _version_tuple(base_version)
+            delta_src = Path(str(item["path"])).resolve()
+            if not delta_src.is_file() or delta_src.suffix.casefold() != ".mpdelta":
+                raise ValueError(f"Không tìm thấy gói .mpdelta hợp lệ để phát hành: {delta_src}")
+            delta_dst = target_dir / delta_src.name
+            delta_sha, delta_size = _copy_artifact_checked(delta_src, delta_dst)
+            entry: dict[str, object] = {
+                "package": delta_dst.name,
+                "sha256": delta_sha,
+                "size": delta_size,
+            }
+            if "changed_files" in item:
+                entry["changed_files"] = int(item["changed_files"])
+            if "unchanged_files" in item:
+                entry["unchanged_files"] = int(item["unchanged_files"])
+            published_deltas[base_version] = entry
+
+        full_sha, full_size = _copy_artifact_checked(package, published_package)
+        if published_deltas:
+            deltas_payload = {
+                "schema": 1,
+                "version": str(version),
+                "full_package": published_package.name,
+                "full_sha256": full_sha,
+                "deltas": dict(sorted(published_deltas.items(), key=lambda pair: _version_tuple(pair[0]))),
+            }
+            deltas_catalog_part.write_text(
+                json.dumps(deltas_payload, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(deltas_catalog_part, deltas_catalog)
+
+        # Keep latest.json strictly on the 7 legacy keys so existing <=0.1.10 clients stay compatible.
         payload = {
             "schema": 1,
             "channel": channel.strip(),
             "version": str(version),
             "package": published_package.name,
-            "sha256": _sha256(published_package),
-            "size": published_package.stat().st_size,
+            "sha256": full_sha,
+            "size": full_size,
             "notes": notes,
         }
         catalog_part.write_text(
@@ -292,8 +551,8 @@ def publish_update(
         )
         os.replace(catalog_part, catalog)
     except Exception:
-        package_part.unlink(missing_ok=True)
         catalog_part.unlink(missing_ok=True)
+        deltas_catalog_part.unlink(missing_ok=True)
         raise
     return published_package, catalog
 
@@ -371,6 +630,24 @@ def _parse_args(argv=None):
     parser.add_argument("--build-update", action="store_true", help="Tạo .mpupdate từ dist onedir hiện có.")
     parser.add_argument("--min-app-version", help="Phiên bản cũ nhất được phép cập nhật.")
     parser.add_argument("--update-output", help="Đường dẫn .mpupdate đầu ra.")
+    parser.add_argument(
+        "--delta-from",
+        action="append",
+        default=[],
+        help="Đường dẫn gói .mpupdate hoặc thư mục apps/<ver> nền để tạo .mpdelta (lặp lại được).",
+    )
+    parser.add_argument(
+        "--delta-history-dir",
+        action="append",
+        default=[],
+        help="Thư mục chứa các gói .mpupdate cũ để tự động tạo .mpdelta.",
+    )
+    parser.add_argument(
+        "--delta-max-bases",
+        type=int,
+        default=3,
+        help="Số phiên bản nền gần nhất khi dùng --delta-history-dir (mặc định: 3).",
+    )
     parser.add_argument("--publish-dir", help="Thư mục LAN/web-root nhận package và latest.json.")
     parser.add_argument("--release-notes", default="", help="Ghi chú ngắn đưa vào latest.json.")
     return parser.parse_args(argv)
@@ -384,24 +661,64 @@ def main(argv=None) -> int:
     if not args.min_app_version:
         raise SystemExit("Thiếu tham số tạo update: --min-app-version")
     release = json.loads((PROJECT_ROOT / "release.json").read_text(encoding="utf-8-sig"))
+    version = str(release["version"])
     output = Path(args.update_output) if args.update_output else (
-        PROJECT_ROOT / "release_artifacts" / f"MP2027_Manager-{release['version']}.mpupdate"
+        PROJECT_ROOT / "release_artifacts" / f"MP2027_Manager-{version}.mpupdate"
     )
     artifact = build_hash_checked_update(
         DIST_ROOT,
         output,
         min_app_version=args.min_app_version,
     )
-    print(f"Đã tạo bản cập nhật kiểm tra hash: {artifact}")
+    print(f"Đã tạo bản cập nhật đầy đủ kiểm tra hash: {artifact}")
+
+    base_sources: list[Path] = [Path(item).expanduser().resolve() for item in args.delta_from]
+    if args.delta_history_dir:
+        discovered = discover_prior_update_packages(
+            args.delta_history_dir,
+            target_version=version,
+            max_bases=args.delta_max_bases,
+        )
+        seen_paths = {os.path.normcase(str(path)) for path in base_sources}
+        for path in discovered:
+            norm = os.path.normcase(str(path))
+            if norm not in seen_paths:
+                seen_paths.add(norm)
+                base_sources.append(path)
+
+    delta_packages: list[dict[str, object]] = []
+    seen_base_versions: set[str] = set()
+    for base_source in base_sources:
+        base_version, _ = _base_inventory_from_source(base_source)
+        if base_version in seen_base_versions:
+            continue
+        seen_base_versions.add(base_version)
+        delta_output = output.parent / f"MP2027_Manager-{base_version}_to_{version}.mpdelta"
+        delta_info = build_delta_update(
+            DIST_ROOT,
+            base_source,
+            delta_output,
+            min_app_version=args.min_app_version,
+        )
+        delta_packages.append(delta_info)
+        print(
+            f"Đã tạo gói delta: {delta_info['path']} "
+            f"({int(delta_info['size']) / (1024 * 1024):.2f} MB, "
+            f"đổi/mới={delta_info['changed_files']}, giữ nguyên={delta_info['unchanged_files']})"
+        )
+
     if args.publish_dir:
         published, catalog = publish_update(
             artifact,
             args.publish_dir,
             channel=str(release["channel"]),
-            version=str(release["version"]),
+            version=version,
             notes=args.release_notes,
+            delta_packages=delta_packages or None,
         )
         print(f"Đã phát hành gói nguyên tử: {published}")
+        if delta_packages:
+            print(f"Đã phát hành {len(delta_packages)} gói .mpdelta và deltas.json.")
         print(f"Đã cập nhật catalog sau cùng: {catalog}")
     return 0
 

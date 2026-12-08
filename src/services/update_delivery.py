@@ -31,6 +31,8 @@ from src.services.update_security import (
 
 CONFIG_SCHEMA = 1
 CATALOG_SCHEMA = 1
+DELTAS_CATALOG_SCHEMA = 1
+DELTAS_CATALOG_FILENAME = "deltas.json"
 MAX_CONFIG_BYTES = 256 * 1024
 MAX_CATALOG_BYTES = 256 * 1024
 # Backward-compatible export for delivery tests and callers. The authoritative
@@ -40,6 +42,7 @@ MAX_DOWNLOAD_BYTES = MAX_ARTIFACT_BYTES
 DEFAULT_TIMEOUT_SECONDS = 5.0
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 _SAFE_PACKAGE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mpupdate$", re.IGNORECASE)
+_SAFE_DELTA_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mpdelta$", re.IGNORECASE)
 
 
 class UpdateDeliveryError(ValueError):
@@ -62,6 +65,31 @@ class UpdateCandidate:
     size: int | None = None
     sha256: str | None = None
     notes: str = ""
+    is_delta: bool = False
+    base_version: str | None = None
+    fallback_package_name: str | None = None
+    fallback_location: str | None = None
+    fallback_size: int | None = None
+    fallback_sha256: str | None = None
+
+    def fallback_candidate(self) -> "UpdateCandidate | None":
+        if (
+            not self.is_delta
+            or not self.fallback_package_name
+            or not self.fallback_location
+            or self.fallback_size is None
+            or not self.fallback_sha256
+        ):
+            return None
+        return UpdateCandidate(
+            version=self.version,
+            source_type=self.source_type,
+            location=self.fallback_location,
+            package_name=self.fallback_package_name,
+            size=self.fallback_size,
+            sha256=self.fallback_sha256,
+            notes=self.notes,
+        )
 
 
 def _version(value: str) -> tuple[int, int, int]:
@@ -190,11 +218,70 @@ def _manifest_identity(package_path: Path) -> str:
         raise UpdateDeliveryError(f"Bỏ qua gói cập nhật bị hỏng: {package_path.name}") from exc
 
 
+def _has_installed_base(
+    app_root: str | os.PathLike[str] | None,
+    version: str,
+) -> bool:
+    if app_root is None:
+        return False
+    return (Path(app_root).resolve() / "apps" / version / "manifest.json").is_file()
+
+
+def _resolve_folder_root(folder: str | os.PathLike[str]) -> Path:
+    root = Path(folder).expanduser()
+    if root.is_dir():
+        return root
+    loc_norm = str(folder).replace("/", "\\")
+    if loc_norm.lower().startswith("\\\\fstvn01\\data"):
+        alt_fqdn = Path("\\\\fstvn01.kdtvn.local" + loc_norm[len("\\\\fstvn01") :])
+        if alt_fqdn.is_dir():
+            return alt_fqdn
+    return root
+
+
+def _select_delta_entry(
+    payload: Any,
+    *,
+    catalog_version: str,
+    catalog_package: str,
+    catalog_sha256: str,
+    current_version: str,
+) -> tuple[str, str, int] | None:
+    """Return (package_name, sha256, size) when sidecar deltas.json strictly binds to latest.json."""
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("schema") != DELTAS_CATALOG_SCHEMA:
+        return None
+    if str(payload.get("version", "")) != catalog_version:
+        return None
+    if payload.get("full_package") != catalog_package:
+        return None
+    if str(payload.get("full_sha256", "")).lower() != catalog_sha256.lower():
+        return None
+    deltas = payload.get("deltas")
+    if not isinstance(deltas, dict):
+        return None
+    entry = deltas.get(current_version)
+    if not isinstance(entry, dict):
+        return None
+    delta_pkg = entry.get("package")
+    delta_sha = entry.get("sha256")
+    delta_size = entry.get("size")
+    if not isinstance(delta_pkg, str) or not _SAFE_DELTA_NAME.fullmatch(delta_pkg):
+        return None
+    if not isinstance(delta_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", delta_sha.lower()):
+        return None
+    if not isinstance(delta_size, int) or isinstance(delta_size, bool) or not 0 < delta_size <= MAX_DOWNLOAD_BYTES:
+        return None
+    return delta_pkg, delta_sha.lower(), delta_size
+
+
 def _verified_folder_candidate(
     path: Path,
     current_app_version: str,
     *,
     current_database_schema: int,
+    app_root: str | os.PathLike[str] | None = None,
 ) -> UpdateCandidate:
     _manifest_identity(path)
     try:
@@ -202,6 +289,7 @@ def _verified_folder_candidate(
             path,
             current_app_version=current_app_version,
             current_database_schema=current_database_schema,
+            app_root=app_root,
         )
     except (ApplicationUpdateError, ArtifactVerificationError) as exc:
         raise UpdateDeliveryError(str(exc)) from exc
@@ -219,8 +307,9 @@ def discover_folder_updates(
     *,
     current_database_schema: int,
     release_metadata_path_override: str | os.PathLike[str] | None = None,
+    app_root: str | os.PathLike[str] | None = None,
 ) -> list[UpdateCandidate]:
-    root = Path(folder).expanduser()
+    root = _resolve_folder_root(folder)
     if not root.is_dir():
         raise UpdateDeliveryError(f"Không truy cập được thư mục cập nhật: {root}")
     metadata = _release_metadata(release_metadata_path_override)
@@ -231,7 +320,56 @@ def discover_folder_updates(
         package_name, catalog_version, digest, size, notes = _validated_catalog(
             _read_json_file(catalog_path, max_bytes=MAX_CATALOG_BYTES)
         )
+        if _version(catalog_version) <= _version(current_app_version):
+            return []
         package_path = root / package_name
+        deltas_path = root / DELTAS_CATALOG_FILENAME
+        if _has_installed_base(app_root, current_app_version) and deltas_path.is_file():
+            try:
+                selected_delta = _select_delta_entry(
+                    _read_json_file(deltas_path, max_bytes=MAX_CATALOG_BYTES),
+                    catalog_version=catalog_version,
+                    catalog_package=package_name,
+                    catalog_sha256=digest,
+                    current_version=current_app_version,
+                )
+            except UpdateDeliveryError:
+                selected_delta = None
+            if selected_delta is not None:
+                delta_name, delta_sha, delta_size = selected_delta
+                delta_path = root / delta_name
+                if delta_path.is_file():
+                    try:
+                        delta_candidate = _verified_folder_candidate(
+                            delta_path,
+                            current_app_version,
+                            current_database_schema=current_database_schema,
+                            app_root=app_root,
+                        )
+                        if (
+                            delta_candidate.version == catalog_version
+                            and delta_candidate.size == delta_size
+                            and sha256_file(delta_path) == delta_sha
+                        ):
+                            return [
+                                UpdateCandidate(
+                                    version=catalog_version,
+                                    source_type="folder",
+                                    location=str(delta_path),
+                                    package_name=delta_name,
+                                    size=delta_size,
+                                    sha256=delta_sha,
+                                    notes=notes,
+                                    is_delta=True,
+                                    base_version=current_app_version,
+                                    fallback_package_name=package_name,
+                                    fallback_location=str(package_path),
+                                    fallback_size=size,
+                                    fallback_sha256=digest,
+                                )
+                            ]
+                    except (UpdateDeliveryError, OSError):
+                        pass
         candidate = _verified_folder_candidate(
             package_path,
             current_app_version,
@@ -306,17 +444,56 @@ def _validated_catalog(value: Any) -> tuple[str, str, str, int, str]:
     return package_name, version, digest, size, notes
 
 
-def discover_https_update(base_url: str, *, current_version: str, timeout: float = 5.0) -> UpdateCandidate | None:
+def discover_https_update(
+    base_url: str,
+    *,
+    current_version: str,
+    timeout: float = 5.0,
+    app_root: str | os.PathLike[str] | None = None,
+) -> UpdateCandidate | None:
     base = base_url.rstrip("/") + "/"
     package_name, version, digest, size, notes = _validated_catalog(
         _read_https_json(urllib.parse.urljoin(base, "latest.json"), timeout=timeout)
     )
     if _version(version) <= _version(current_version):
         return None
+    full_url = urllib.parse.urljoin(base, urllib.parse.quote(package_name))
+    if _has_installed_base(app_root, current_version):
+        try:
+            deltas_payload = _read_https_json(
+                urllib.parse.urljoin(base, DELTAS_CATALOG_FILENAME),
+                timeout=timeout,
+            )
+            selected_delta = _select_delta_entry(
+                deltas_payload,
+                catalog_version=version,
+                catalog_package=package_name,
+                catalog_sha256=digest,
+                current_version=current_version,
+            )
+        except UpdateDeliveryError:
+            selected_delta = None
+        if selected_delta is not None:
+            delta_name, delta_sha, delta_size = selected_delta
+            return UpdateCandidate(
+                version=version,
+                source_type="https",
+                location=urllib.parse.urljoin(base, urllib.parse.quote(delta_name)),
+                package_name=delta_name,
+                size=delta_size,
+                sha256=delta_sha,
+                notes=notes,
+                is_delta=True,
+                base_version=current_version,
+                fallback_package_name=package_name,
+                fallback_location=full_url,
+                fallback_size=size,
+                fallback_sha256=digest,
+            )
     return UpdateCandidate(
         version=version,
         source_type="https",
-        location=urllib.parse.urljoin(base, urllib.parse.quote(package_name)),
+        location=full_url,
         package_name=package_name,
         size=size,
         sha256=digest,
@@ -335,7 +512,7 @@ def validate_update_source(source_type: str, location: str, *, enabled: bool = T
 def check_update_source(source: UpdateSource, *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
     """Raise when a configured source is unavailable or malformed."""
     if source.type == "folder":
-        folder = Path(source.location).expanduser()
+        folder = _resolve_folder_root(source.location)
         if not folder.is_dir():
             raise UpdateDeliveryError(f"Không truy cập được thư mục cập nhật: {folder}")
         try:
@@ -356,6 +533,7 @@ def discover_available_update(
     current_database_schema: int,
     release_metadata_path_override: str | os.PathLike[str] | None = None,
     timeout: float = 5.0,
+    app_root: str | os.PathLike[str] | None = None,
 ) -> UpdateCandidate | None:
     found: list[UpdateCandidate] = []
     for raw_source in sources:
@@ -368,9 +546,15 @@ def discover_available_update(
                     source.location,
                     current_database_schema=current_database_schema,
                     release_metadata_path_override=release_metadata_path_override,
+                    app_root=app_root,
                 ))
             elif source.type == "https":
-                candidate = discover_https_update(source.location, current_version=current_version, timeout=timeout)
+                candidate = discover_https_update(
+                    source.location,
+                    current_version=current_version,
+                    timeout=timeout,
+                    app_root=app_root,
+                )
                 if candidate is not None:
                     found.append(candidate)
         except (UpdateDeliveryError, TypeError):
@@ -388,7 +572,20 @@ def fetch_update_candidate(
     """Copy/download an update to a local atomic cache and validate catalog hash."""
     cache = Path(runtime_root).resolve() / ".updates" / "downloads"
     cache.mkdir(parents=True, exist_ok=True)
-    destination = cache / f"MP2027_Manager_{candidate.version}.mpupdate"
+    if candidate.is_delta:
+        if not _SAFE_DELTA_NAME.fullmatch(candidate.package_name):
+            raise UpdateDeliveryError("Tên gói cập nhật delta không an toàn")
+        destination = cache / candidate.package_name
+    else:
+        destination = cache / f"MP2027_Manager_{candidate.version}.mpupdate"
+    if (
+        destination.is_file()
+        and candidate.size is not None
+        and candidate.sha256 is not None
+        and destination.stat().st_size == candidate.size
+        and sha256_file(destination) == candidate.sha256.lower()
+    ):
+        return destination
     descriptor, temp_name = tempfile.mkstemp(prefix="download-", suffix=".tmp", dir=cache)
     os.close(descriptor)
     temporary = Path(temp_name)

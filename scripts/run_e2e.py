@@ -751,6 +751,23 @@ def _close_pipeline_connection(
             raise RuntimeError(f"Không thể đóng kết nối database an toàn: {details}") from cleanup_errors[0]
 
 
+def _resolve_project_operational_db(project_config_path: str, effective_base_dir: str) -> str:
+    """Resolve operational_database from project.json without skipping preflight."""
+    from src.services.project_config import ProjectConfig
+
+    default_db = os.path.abspath(os.path.join(effective_base_dir, "mp2027.db"))
+    try:
+        resolved_config = str(Path(project_config_path).resolve())
+        with open(resolved_config, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return default_db
+    if not isinstance(payload, dict):
+        return default_db
+    resolved = ProjectConfig(resolved_config, payload).operational_database
+    return os.path.abspath(resolved) if resolved else default_db
+
+
 def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str,
                            exchange_rate: float = 25450.0,
                            exchange_rate_source: str = "explicit pipeline input",
@@ -838,9 +855,21 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
         system_cost_export = True
         system_cost_start_row = 179
 
-    production_db_path = os.path.abspath(
-        operational_db_path or os.path.join(BASE_DIR, "mp2027.db")
-    )
+    cleaned_project_config = str(project_config_path or "").strip()
+    if cleaned_project_config:
+        try:
+            effective_base_dir = str(Path(cleaned_project_config).resolve().parent)
+        except (OSError, ValueError):
+            effective_base_dir = os.path.dirname(os.path.abspath(cleaned_project_config))
+    else:
+        effective_base_dir = BASE_DIR
+    cleaned_operational_db = str(operational_db_path or "").strip()
+    if cleaned_operational_db:
+        production_db_path = os.path.abspath(cleaned_operational_db)
+    elif cleaned_project_config:
+        production_db_path = _resolve_project_operational_db(cleaned_project_config, effective_base_dir)
+    else:
+        production_db_path = os.path.abspath(os.path.join(BASE_DIR, "mp2027.db"))
     requested_db_path = os.path.abspath(db_path) if db_path else None
     requested_output_dir = os.path.abspath(output_dir or os.path.join(os.getcwd(), f"OUTPUT_FY{fiscal_year}"))
     effective_history_root = run_history_root or os.environ.get("MP_MANAGER_TEST_HISTORY_ROOT")
@@ -890,14 +919,15 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             manual_special_inheritance_dir=manual_special_inheritance_dir,
             manual_special_legacy_starts=manual_special_legacy_starts,
             reference_policy=effective_reference_policy,
-            base_dir=BASE_DIR,
+            operational_database_path=production_db_path,
+            base_dir=effective_base_dir,
         )
         preflight_started = time.perf_counter()
         preflight_cache_hit = False
-        if project_config_path:
+        if cleaned_project_config:
             preflight, preflight_cache_hit = cached_preflight_fiscal_run(
                 run_context,
-                extra_paths=(project_config_path,),
+                extra_paths=(cleaned_project_config,),
             )
             log_callback(
                 "Kiểm tra nguồn: dùng kết quả đã duyệt, metadata không đổi."

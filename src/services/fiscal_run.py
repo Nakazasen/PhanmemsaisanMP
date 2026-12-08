@@ -17,6 +17,7 @@ import subprocess
 import sys
 import uuid
 from typing import Callable, Iterable
+from urllib.parse import quote
 
 import openpyxl
 
@@ -390,6 +391,8 @@ class FiscalRunContext:
     ordered_sources: tuple[dict[str, object], ...] = ()
     reference_policy: str = REFERENCE_POLICY_DISABLED
     application_version: str = "unknown"
+    project_root: str | None = None
+    operational_database_path: str | None = None
 
     def with_resolution(self, sources: dict[str, tuple[str, ...]]) -> "FiscalRunContext":
         return replace(self, resolved_sources=sources, ordered_sources=resolve_ordered_sources(self))
@@ -550,6 +553,7 @@ def create_fiscal_run_context(
     manual_special_inheritance_dir: str | None = None,
     manual_special_legacy_starts: dict[str, int] | None = None,
     reference_policy: str | None = None,
+    operational_database_path: str | None = None,
     base_dir: str | os.PathLike[str] | None = None,
     run_id: str | None = None,
 ) -> FiscalRunContext:
@@ -589,6 +593,31 @@ def create_fiscal_run_context(
         raise ValueError(f"Chính sách file tham khảo không hợp lệ: {resolved_reference_policy}")
     if year != 2027 and resolved_reference_policy == REFERENCE_POLICY_LEGACY_FY2027_MAP:
         raise ValueError("Chỉ FY2027 mới được dùng bảng tham khảo tương thích cũ.")
+    raw_manual_store = str(manual_input_store).strip() if manual_input_store is not None else ""
+    if not raw_manual_store:
+        resolved_manual_store = str(Path(defaults["manual_input_store"]).resolve())
+    elif _has_invalid_path_chars(raw_manual_store):
+        resolved_manual_store = raw_manual_store
+    else:
+        resolved_manual_path = _safe_resolve_path(raw_manual_store)
+        if resolved_manual_path is None:
+            resolved_manual_store = raw_manual_store
+        elif raw_manual_store.endswith(("/", "\\")):
+            resolved_manual_store = str(resolved_manual_path).rstrip("/\\") + os.sep
+        else:
+            resolved_manual_store = str(resolved_manual_path)
+    raw_operational_db = (
+        str(operational_database_path).strip() if operational_database_path is not None else ""
+    )
+    resolved_operational_db: str | None = None
+    if raw_operational_db:
+        if _has_invalid_path_chars(raw_operational_db):
+            resolved_operational_db = raw_operational_db
+        else:
+            resolved_op_path = _safe_resolve_path(raw_operational_db)
+            resolved_operational_db = (
+                str(resolved_op_path) if resolved_op_path is not None else raw_operational_db
+            )
     return FiscalRunContext(
         run_id=run_id or uuid.uuid4().hex,
         fiscal_year=year,
@@ -602,7 +631,7 @@ def create_fiscal_run_context(
         exchange_rate=float(exchange_rate),
         exchange_rate_source=str(exchange_rate_source or "").strip(),
         history_root=str(Path(history_root or defaults["history_root"]).resolve()),
-        manual_input_store=str(Path(manual_input_store or defaults["manual_input_store"]).resolve()),
+        manual_input_store=resolved_manual_store,
         manual_special_inheritance_dir=(
             str(Path(manual_special_inheritance_dir).resolve())
             if manual_special_inheritance_dir
@@ -615,6 +644,8 @@ def create_fiscal_run_context(
         },
         reference_policy=resolved_reference_policy,
         application_version=application_version,
+        project_root=str(root.resolve()),
+        operational_database_path=resolved_operational_db,
     )
 
 
@@ -855,28 +886,196 @@ def _preflight_headcount_coverage(context: FiscalRunContext) -> tuple[tuple[str,
     return expected, None
 
 
+_WINDOWS_INVALID_PATH_CHARS = frozenset('<>:"|?*')
+
+
+def _has_invalid_path_chars(raw_path: str) -> bool:
+    if any(ord(ch) < 32 for ch in raw_path):
+        return True
+    if os.name == "nt":
+        body = raw_path
+        if body.startswith("\\\\?\\UNC\\"):
+            body = body[8:]
+        elif body.startswith("\\\\?\\"):
+            body = body[4:]
+        if len(body) >= 2 and body[0].isalpha() and body[1] == ":":
+            body = body[2:]
+        if any(ch in _WINDOWS_INVALID_PATH_CHARS for ch in body):
+            return True
+    return False
+
+
+def _safe_resolve_path(raw_path: str) -> Path | None:
+    try:
+        return Path(raw_path).resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _sqlite_readonly_uri(path: Path) -> str:
+    """Build a read-only SQLite file URI that also supports Windows UNC paths."""
+    raw = str(path)
+    if raw.startswith("\\\\?\\UNC\\"):
+        unc_posix = "//" + raw[8:].replace("\\", "/")
+        return f"file://{quote(unc_posix, safe='/:')}?mode=ro"
+    if raw.startswith("\\\\?\\"):
+        return f"{Path(raw[4:]).as_uri()}?mode=ro"
+    posix_like = raw.replace("\\", "/")
+    if posix_like.startswith("//"):
+        return f"file://{quote(posix_like, safe='/:')}?mode=ro"
+    return f"{path.as_uri()}?mode=ro"
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_strictly_inside(path: Path, root: Path) -> bool:
+    try:
+        return bool(path.relative_to(root).parts)
+    except ValueError:
+        return False
+
+
+def _same_resolved_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left)) == os.path.normcase(str(right))
+
+
+def _fy_markers_in_parts(parts: Iterable[str]) -> set[int]:
+    years: set[int] = set()
+    for part in parts:
+        years.update(_years_in_text(part, allow_periods=False))
+    return years
+
+
+def _is_scoped_headcount_dir(headcount_dir: Path, project_root: Path | None) -> bool:
+    """Exclude drive roots and shared project/raw roots from the headcount-dir bypass."""
+    if headcount_dir.parent == headcount_dir:
+        return False
+    if project_root is not None:
+        if _same_resolved_path(headcount_dir, project_root):
+            return False
+        if _same_resolved_path(headcount_dir, (project_root / "raw").resolve()):
+            return False
+    return True
+
+
 def _validate_manual_input_store(context: FiscalRunContext) -> str | None:
     """Reject a future-FY manual store that is unscoped or contains another FY."""
     if context.fiscal_year == 2027:
         return None  # handled by the explicit one-time FY2027 migration
-    store = Path(context.manual_input_store or "")
-    if not store:
+    raw_store = str(context.manual_input_store or "").strip()
+    if not raw_store:
         return "Chưa xác định được kho dữ liệu nhập tay theo năm."
-    try:
-        store.resolve().relative_to(Path(context.headcount_source_dir).resolve())
-    except ValueError:
-        return "Kho dữ liệu nhập tay phải nằm trong raw/FY của năm đang chạy."
+    if _has_invalid_path_chars(raw_store):
+        return "Đường dẫn kho dữ liệu nhập tay không hợp lệ."
+    if raw_store.endswith(("/", "\\")):
+        return "Kho dữ liệu nhập tay phải là tệp SQLite, không phải thư mục."
+    store = _safe_resolve_path(raw_store)
+    if store is None:
+        return "Đường dẫn kho dữ liệu nhập tay không hợp lệ."
+    if not store.name or store.is_dir():
+        return "Kho dữ liệu nhập tay phải là tệp SQLite, không phải thư mục."
+
+    year = int(context.fiscal_year)
+    raw_project_root = str(context.project_root or "").strip()
+    project_root = (
+        _safe_resolve_path(raw_project_root)
+        if raw_project_root and not _has_invalid_path_chars(raw_project_root)
+        else None
+    )
+    raw_operational = str(context.operational_database_path or "").strip()
+    operational_path = (
+        _safe_resolve_path(raw_operational)
+        if raw_operational and not _has_invalid_path_chars(raw_operational)
+        else None
+    )
+    if operational_path is not None and _same_resolved_path(store, operational_path):
+        return "Kho dữ liệu nhập tay không được trùng với CSDL vận hành."
+    if store.name.casefold() == "mp2027.db":
+        return "Kho dữ liệu nhập tay không được dùng chung tệp CSDL cũ mp2027.db."
+
+    expected_annual_dir = (project_root / "raw" / f"FY{year}").resolve() if project_root else None
+    raw_headcount_dir = str(context.headcount_source_dir or "").strip()
+    headcount_dir = (
+        _safe_resolve_path(raw_headcount_dir)
+        if raw_headcount_dir and not _has_invalid_path_chars(raw_headcount_dir)
+        else None
+    )
+
+    if any(
+        candidate is not None and _same_resolved_path(store, candidate)
+        for candidate in (project_root, expected_annual_dir, headcount_dir)
+    ):
+        return "Kho dữ liệu nhập tay phải là tệp SQLite, không phải thư mục."
+
+    in_annual_dir = expected_annual_dir is not None and _is_strictly_inside(store, expected_annual_dir)
+    in_headcount_dir = (
+        headcount_dir is not None
+        and _is_scoped_headcount_dir(headcount_dir, project_root)
+        and _is_strictly_inside(store, headcount_dir)
+    )
+
+    if in_annual_dir:
+        scoped_parts = store.relative_to(expected_annual_dir).parts
+        foreign_years = _fy_markers_in_parts(scoped_parts) - {year}
+        if foreign_years:
+            return (
+                "Kho dữ liệu nhập tay chứa dấu hiệu năm khác "
+                f"({', '.join(f'FY{y}' for y in sorted(foreign_years))})."
+            )
+    elif in_headcount_dir:
+        hc_scope = (
+            headcount_dir.relative_to(project_root).parts
+            if project_root is not None and _is_relative_to(headcount_dir, project_root)
+            else (headcount_dir.parent.name, headcount_dir.name)
+        )
+        foreign_years = _fy_markers_in_parts((*hc_scope, *store.relative_to(headcount_dir).parts)) - {year}
+        if foreign_years:
+            return (
+                "Kho dữ liệu nhập tay chứa dấu hiệu năm khác "
+                f"({', '.join(f'FY{y}' for y in sorted(foreign_years))})."
+            )
+    else:
+        custom_parts = (
+            store.relative_to(project_root).parts
+            if project_root is not None and _is_relative_to(store, project_root)
+            else (store.parent.parent.name, store.parent.name, store.name)
+        )
+        markers = _fy_markers_in_parts(custom_parts)
+        foreign_years = markers - {year}
+        if foreign_years:
+            return (
+                "Kho dữ liệu nhập tay chứa dấu hiệu năm khác "
+                f"({', '.join(f'FY{y}' for y in sorted(foreign_years))})."
+            )
+        if year not in markers:
+            return f"Kho dữ liệu nhập tay phải nằm trong raw/FY{year} hoặc thư mục mang nhãn FY{year}."
+
     if not store.exists():
         return None
+
     import sqlite3
+
+    from src.services.manual_staffing_overrides import _FY_SCOPED_MANUAL_TABLES
+
+    baseline = str(context.baseline_period or "").strip() or fiscal_baseline_period(year)
+    periods = tuple(
+        str(period).strip()
+        for period in context.fiscal_periods
+        if str(period or "").strip()
+    ) or tuple(fiscal_periods(year))
+    allowed_periods = tuple(dict.fromkeys((baseline, *periods)))
+    placeholders = ",".join("?" for _ in allowed_periods)
+
     try:
-        conn = sqlite3.connect(store)
+        conn = sqlite3.connect(_sqlite_readonly_uri(store), uri=True)
         try:
-            for table in (
-                "fact_manual_headcount_time_override",
-                "fact_manual_headcount_baseline_override",
-                "fact_bus_headcount_drivers",
-            ):
+            for table in _FY_SCOPED_MANUAL_TABLES:
                 exists = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
                 ).fetchone()
@@ -886,13 +1085,45 @@ def _validate_manual_input_store(context: FiscalRunContext) -> str | None:
                 if "fiscal_year" not in columns:
                     return f"Kho nhập tay thiếu trường fiscal_year ở bảng {table}."
                 foreign = conn.execute(
-                    f"SELECT COUNT(*) FROM {table} WHERE fiscal_year<>?", (context.fiscal_year,)
+                    f"SELECT COUNT(*) FROM {table} WHERE fiscal_year IS NULL OR fiscal_year<>?",
+                    (year,),
                 ).fetchone()[0]
                 if foreign:
-                    return f"Kho nhập tay có {foreign} dòng {table} không thuộc FY{context.fiscal_year}."
+                    return f"Kho nhập tay có {foreign} dòng {table} không thuộc FY{year}."
+                if table != "fact_bus_headcount_drivers":
+                    if "period" not in columns:
+                        return f"Kho nhập tay thiếu trường period ở bảng {table}."
+                    foreign_periods = conn.execute(
+                        f"""SELECT COUNT(*) FROM {table}
+                            WHERE period IS NULL OR CAST(period AS TEXT) NOT IN ({placeholders})""",
+                        allowed_periods,
+                    ).fetchone()[0]
+                    if foreign_periods:
+                        return f"Kho nhập tay có {foreign_periods} dòng {table} ngoài phạm vi kỳ FY{year}."
+
+            hc_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fact_monthly_headcount'"
+            ).fetchone()
+            if hc_exists:
+                hc_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(fact_monthly_headcount)").fetchall()
+                }
+                if not {"source", "period"}.issubset(hc_columns):
+                    return "Kho nhập tay thiếu trường source hoặc period ở bảng fact_monthly_headcount."
+                foreign_hc = conn.execute(
+                    f"""SELECT COUNT(*) FROM fact_monthly_headcount
+                        WHERE LOWER(TRIM(COALESCE(source, '')))='manual'
+                          AND (period IS NULL OR CAST(period AS TEXT) NOT IN ({placeholders}))""",
+                    allowed_periods,
+                ).fetchone()[0]
+                if foreign_hc:
+                    return (
+                        f"Kho nhập tay có {foreign_hc} dòng fact_monthly_headcount (manual) "
+                        f"ngoài phạm vi kỳ FY{year}."
+                    )
         finally:
             conn.close()
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError) as exc:
         return f"Không đọc được kho dữ liệu nhập tay: {exc}"
     return None
 

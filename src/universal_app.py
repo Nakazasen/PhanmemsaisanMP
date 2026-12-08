@@ -708,19 +708,100 @@ def _uniform_policy_warning(issue) -> str | None:
     return t("preflight_uniform_incompatible_warning", filename=filename, details=reason)
 
 
+_PREFLIGHT_CATEGORY_LABELS = {
+    "manual_inputs": "Kho dữ liệu nhập tay",
+    "template": "Tệp mẫu FORM",
+    "headcount": "Nguồn nhân sự & thời gian",
+    "exchange_rate": "Tỷ giá",
+    "uniform_policy": "Bảng đồng phục & cốc xếp",
+    "source_dir": "Thư mục nguồn chi phí",
+    "source_inventory": "Kiểm kê tệp nguồn",
+    "form_uniform_master": "Danh mục đồng phục trên FORM",
+}
+
+
+def _preflight_category_label(category: str) -> str:
+    return CATEGORY_DISPLAY_NAMES.get(
+        category,
+        _PREFLIGHT_CATEGORY_LABELS.get(category, category),
+    )
+
+
+def _clean_preflight_reason(reason: object) -> str:
+    return str(reason or "").strip().rstrip(".。").rstrip()
+
+
+def _preflight_issue_filename(path: object) -> str:
+    raw = str(path or "").strip()
+    if not raw:
+        return t("preflight_no_file")
+    return os.path.basename(raw.rstrip("\\/")) or raw
+
+
+def _strip_wrapping_quotes(value: object) -> str:
+    text = str(value or "").strip()
+    while (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+        text = text[1:-1].strip()
+    return text.strip('"').strip("'").strip()
+
+
+def _nearest_existing_directory(path: str) -> str:
+    candidate = str(path or "").strip()
+    while candidate:
+        if os.path.isdir(candidate):
+            return candidate
+        parent = os.path.dirname(candidate)
+        if not parent or parent == candidate:
+            return ""
+        candidate = parent
+    return ""
+
+
+def _normalized_store_signature(path: str | None) -> str:
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(raw))
+    except (OSError, ValueError):
+        return os.path.normcase(raw)
+
+
+def _preflight_approval_signature(
+    fiscal_year: int,
+    template: str,
+    source: str,
+    headcount: str,
+    exchange_rate: float,
+    uniform_policy_path: str | None,
+    manual_input_store: str | None,
+    operational_database: str | None,
+) -> tuple:
+    return (
+        fiscal_year,
+        os.path.abspath(template),
+        os.path.abspath(source),
+        os.path.abspath(headcount),
+        float(exchange_rate),
+        _uniform_policy_signature(uniform_policy_path),
+        _normalized_store_signature(manual_input_store),
+        _normalized_store_signature(operational_database),
+    )
+
+
 def _localized_preflight_issue_warning(issue) -> str:
     """Return a fully localized, actionable warning for the incomplete-run dialog."""
     uniform_warning = _uniform_policy_warning(issue)
     if uniform_warning:
         return uniform_warning
 
-    label = CATEGORY_DISPLAY_NAMES.get(issue.category, issue.category)
-    filename = os.path.basename(issue.path) if issue.path else t("preflight_no_file")
+    label = _preflight_category_label(issue.category)
+    filename = _preflight_issue_filename(issue.path)
     return t(
         "preflight_issue_impact_format",
         label=label,
         filename=filename,
-        reason=issue.reason,
+        reason=_clean_preflight_reason(issue.reason),
         impact=issue.impact,
     )
 
@@ -971,6 +1052,7 @@ class MPManagerApp:
                     manual_input_store=paths.manual_input_store,
                     manual_special_inheritance_dir=paths.manual_special_inheritance_dir,
                     manual_special_legacy_starts=paths.manual_special_legacy_starts,
+                    operational_database_path=self._operational_database(),
                     base_dir=self.project.root_dir,
                 )
                 checker = lambda active_context: preflight_fiscal_run(
@@ -1024,13 +1106,15 @@ class MPManagerApp:
                     return
                 summary = self._localized_preflight_summary(report)
 
-                signature = (
+                signature = _preflight_approval_signature(
                     fiscal_year,
-                    os.path.abspath(template),
-                    os.path.abspath(source),
-                    os.path.abspath(headcount),
-                    float(exchange_rate),
-                    _uniform_policy_signature(context.uniform_policy_path),
+                    template,
+                    source,
+                    headcount,
+                    exchange_rate,
+                    context.uniform_policy_path,
+                    paths.manual_input_store,
+                    self._operational_database(),
                 )
                 self._run_on_ui_thread(
                     self._finish_preflight_check,
@@ -1095,10 +1179,16 @@ class MPManagerApp:
             return t("preflight_summary_incomplete") + " | ".join(issue_lines)
         issue_lines = []
         for issue in report.blocking_issues:
-            label = CATEGORY_DISPLAY_NAMES.get(issue.category, issue.category)
-            filename = os.path.basename(issue.path) if issue.path else t("preflight_no_file")
+            label = _preflight_category_label(issue.category)
+            filename = _preflight_issue_filename(issue.path)
             issue_lines.append(
-                t("preflight_issue_action_format", label=label, filename=filename, reason=issue.reason, action=issue.action)
+                t(
+                    "preflight_issue_action_format",
+                    label=label,
+                    filename=filename,
+                    reason=_clean_preflight_reason(issue.reason),
+                    action=issue.action,
+                )
             )
         return " | ".join(issue_lines) or t("preflight_summary_unmet")
 
@@ -1320,7 +1410,7 @@ class MPManagerApp:
         fields = [
             (t("storage_op_db"), "operational_database", self.project.operational_database, "file"),
             (t("storage_uniform_policy"), "uniform_policy", paths.uniform_policy_path or "", "file"),
-            (t("storage_manual_input"), "manual_input", paths.manual_input_store, "file"),
+            (t("storage_manual_input"), "manual_input", paths.manual_input_store, "save_db"),
             (t("storage_manual_special_inheritance"), "manual_special_inheritance", paths.manual_special_inheritance_dir or "", "dir"),
             (t("storage_manual_special_legacy_starts"), "manual_special_legacy_starts", _format_manual_special_legacy_starts(paths.manual_special_legacy_starts), "text"),
             (t("storage_output_dir"), "output_dir", paths.output_dir, "dir"),
@@ -1334,6 +1424,10 @@ class MPManagerApp:
             ttk.Entry(dialog, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=8, pady=8)
             if kind == "dir":
                 command = lambda var=variable, title=label: self._choose_project_directory(var, title)
+            elif kind == "save_db":
+                command = lambda var=variable, title=label: self._choose_project_save_db(
+                    var, title, parent=dialog
+                )
             elif kind == "file":
                 command = lambda var=variable, title=label: self._choose_project_file(var, title)
             else:
@@ -1391,6 +1485,39 @@ class MPManagerApp:
     @staticmethod
     def _choose_project_file(variable: tk.StringVar, title: str) -> None:
         path = filedialog.askopenfilename(title=t("choose_path_title", name=title))
+        if path:
+            variable.set(path)
+
+    @staticmethod
+    def _choose_project_save_db(
+        variable: tk.StringVar,
+        title: str,
+        *,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        current = _strip_wrapping_quotes(variable.get())
+        if not current:
+            candidate_dir = ""
+            initial_file = "manual_inputs.db"
+        elif current.endswith(("/", "\\")) or os.path.isdir(current):
+            candidate_dir = current.rstrip("\\/") or current
+            initial_file = "manual_inputs.db"
+        else:
+            candidate_dir = os.path.dirname(current)
+            initial_file = os.path.basename(current) or "manual_inputs.db"
+        options: dict[str, object] = {
+            "title": t("choose_path_title", name=title),
+            "confirmoverwrite": False,
+            "defaultextension": ".db",
+            "filetypes": [("SQLite database", "*.db"), (t("all_files_type"), "*.*")],
+            "initialfile": initial_file,
+        }
+        initial_dir = _nearest_existing_directory(candidate_dir)
+        if initial_dir:
+            options["initialdir"] = initial_dir
+        if parent is not None:
+            options["parent"] = parent
+        path = filedialog.asksaveasfilename(**options)
         if path:
             variable.set(path)
 
@@ -2097,6 +2224,7 @@ class MPManagerApp:
                     config["sources"],
                     current_version=current_version,
                     current_database_schema=CURRENT_SCHEMA_VERSION,
+                    app_root=app_root,
                 )
                 self._run_on_ui_thread(
                     self._offer_discovered_update, candidate, app_root, current_version
@@ -2131,13 +2259,38 @@ class MPManagerApp:
 
         def worker():
             try:
-                package_path = fetch_update_candidate(candidate, BASE_DIR)
-                state = install_runtime_application_update(
-                    package_path,
-                    app_root,
-                    BASE_DIR,
-                    current_database_schema=CURRENT_SCHEMA_VERSION,
-                )
+                active_candidate = candidate
+                if getattr(active_candidate, "is_delta", False) and active_candidate.size:
+                    size_mb = active_candidate.size / (1024 * 1024)
+                    self._run_on_ui_thread(
+                        self.log,
+                        f"Dùng gói cập nhật vi phân (Delta Update) {active_candidate.package_name} ({size_mb:.2f} MB).",
+                    )
+                try:
+                    package_path = fetch_update_candidate(active_candidate, BASE_DIR)
+                    state = install_runtime_application_update(
+                        package_path,
+                        app_root,
+                        BASE_DIR,
+                        current_database_schema=CURRENT_SCHEMA_VERSION,
+                    )
+                except Exception as delta_exc:
+                    fallback_fn = getattr(active_candidate, "fallback_candidate", None)
+                    fallback = fallback_fn() if callable(fallback_fn) else None
+                    if not getattr(active_candidate, "is_delta", False) or fallback is None:
+                        raise
+                    self._run_on_ui_thread(
+                        self.log,
+                        f"Gói delta không áp dụng được ({_friendly_error_message(delta_exc)}); "
+                        f"tự động chuyển sang gói đầy đủ {fallback.package_name}.",
+                    )
+                    package_path = fetch_update_candidate(fallback, BASE_DIR)
+                    state = install_runtime_application_update(
+                        package_path,
+                        app_root,
+                        BASE_DIR,
+                        current_database_schema=CURRENT_SCHEMA_VERSION,
+                    )
                 self._run_on_ui_thread(self._finish_application_update, state, None)
             except Exception as exc:
                 self._run_on_ui_thread(self._finish_application_update, None, exc)
@@ -2187,6 +2340,7 @@ class MPManagerApp:
                     reachable_sources,
                     current_version=current_version,
                     current_database_schema=CURRENT_SCHEMA_VERSION,
+                    app_root=app_root,
                 )
             except Exception as exc:
                 self._run_on_ui_thread(
@@ -2259,6 +2413,15 @@ class MPManagerApp:
         self.log(f"Đã lên lịch khởi động phiên bản mới: {entrypoint}")
         self.root.quit()
         self.root.destroy()
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                if sys.stdout is not None:
+                    sys.stdout.flush()
+                if sys.stderr is not None:
+                    sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
 
     def browse_template(self):
         current = self.template_path.get().strip()
@@ -4740,13 +4903,16 @@ class MPManagerApp:
                     missing_baselines,
                 )
                 return
-            signature = (
+            paths = self._project_paths(fiscal_year)
+            signature = _preflight_approval_signature(
                 fiscal_year,
-                os.path.abspath(template),
-                os.path.abspath(source),
-                os.path.abspath(headcount_source),
-                float(exchange_rate),
-                _uniform_policy_signature(self._project_paths(fiscal_year).uniform_policy_path),
+                template,
+                source,
+                headcount_source,
+                exchange_rate,
+                paths.uniform_policy_path,
+                paths.manual_input_store,
+                self._operational_database(),
             )
             approved_report = self._approved_preflight_report
             if (

@@ -14,7 +14,7 @@ from src.services.fiscal_run import FiscalRunContext, RunPreflightReport, prefli
 from src.services.project_config import launcher_config_path
 
 CACHE_SCHEMA_VERSION = 2
-FINGERPRINT_RULE_VERSION = 1
+FINGERPRINT_RULE_VERSION = 2
 CACHE_FILENAME = "preflight_cache.json"
 MAX_CACHE_ENTRIES = 32
 
@@ -26,13 +26,21 @@ def default_preflight_cache_path(local_app_data: str | None = None) -> str:
 def _normalized_path(path: str | os.PathLike[str] | None) -> str:
     if not path:
         return ""
-    return os.path.normcase(os.path.abspath(os.fspath(path)))
+    raw = os.fspath(path)
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return ""
+    try:
+        return os.path.normcase(os.path.abspath(raw))
+    except (OSError, ValueError):
+        return os.path.normcase(str(raw))
 
 
 def _file_stat(path: Path) -> dict[str, object]:
     try:
         stat = path.stat()
-    except OSError:
+    except (OSError, ValueError):
         return {"path": _normalized_path(path), "kind": "missing"}
     return {
         "path": _normalized_path(path),
@@ -112,6 +120,8 @@ def preflight_fingerprint_payload(
         "exchange_rate": context.exchange_rate,
         "exchange_rate_source": context.exchange_rate_source,
         "reference_policy": context.reference_policy,
+        "project_root": _normalized_path(context.project_root),
+        "operational_database_path": _normalized_path(context.operational_database_path),
         "paths": [_file_stat(Path(path)) for path in direct_paths if path],
         "source_snapshot": _annual_source_snapshot(context.source_dir),
         "headcount_snapshot": _directory_snapshot(context.headcount_source_dir),

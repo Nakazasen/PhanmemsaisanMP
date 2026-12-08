@@ -97,7 +97,7 @@ a = Analysis(
         'torchvision',
         'transformers',
     ],
-    noarchive=False,
+    noarchive=True,
     optimize=0,
 )
 pyz = PYZ(a.pure)

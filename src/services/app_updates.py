@@ -8,19 +8,25 @@ trước khi kích hoạt.
 
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from src.services.update_security import (
     ArtifactVerificationError,
     MAX_MANIFEST_BYTES,
+    _safe_relative_path,
     canonical_json_bytes,
     release_metadata_path,
     safe_extract_zip,
@@ -30,6 +36,88 @@ from src.services.update_security import (
 )
 
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+DELTA_META_FILENAME = "delta_meta.json"
+DELTA_META_SCHEMA = 1
+_IN_PROCESS_UPDATE_LOCK = threading.Lock()
+_IN_PROCESS_ACTIVE_KEYS: set[str] = set()
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Hardlink an immutable file on the same NTFS volume, falling back to shutil.copy2."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+@contextmanager
+def _acquire_install_root_mutex(
+    install_root: str | os.PathLike[str],
+    timeout_ms: int = 15_000,
+) -> Iterator[None]:
+    """Serialize update installation per install root across threads and processes."""
+    norm_root = os.path.normcase(str(Path(install_root).resolve()))
+    digest = hashlib.sha256(norm_root.encode("utf-8")).hexdigest()[:16]
+    lock_key = f"Local\\MP2027_Manager_Update_{digest}"
+
+    with _IN_PROCESS_UPDATE_LOCK:
+        if lock_key in _IN_PROCESS_ACTIVE_KEYS:
+            raise ApplicationUpdateError("Một tiến trình cập nhật khác đang chạy trên cùng thư mục cài đặt.")
+        _IN_PROCESS_ACTIVE_KEYS.add(lock_key)
+
+    handle = None
+    kernel32 = None
+    lock_file: Path | None = None
+    try:
+        if sys.platform == "win32":
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+            kernel32.ReleaseMutex.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.CreateMutexW(None, False, lock_key)
+            if handle:
+                wait_res = kernel32.WaitForSingleObject(handle, int(timeout_ms))
+                if wait_res not in (0x00000000, 0x00000080):
+                    kernel32.CloseHandle(handle)
+                    handle = None
+                    raise ApplicationUpdateError("Hết thời gian chờ khóa cập nhật đồng thời.")
+        else:
+            lock_dir = Path(install_root).resolve() / ".staging"
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            candidate = lock_dir / f"update_{digest}.lock"
+            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            lock_file = candidate
+        yield
+    except FileExistsError as exc:
+        raise ApplicationUpdateError("Một tiến trình cập nhật khác đang chạy trên cùng thư mục cài đặt.") from exc
+    finally:
+        if handle and kernel32 is not None:
+            try:
+                kernel32.ReleaseMutex(handle)
+            except Exception:
+                pass
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+        if lock_file is not None:
+            try:
+                lock_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        with _IN_PROCESS_UPDATE_LOCK:
+            _IN_PROCESS_ACTIVE_KEYS.discard(lock_key)
 
 
 class ApplicationUpdateError(ArtifactVerificationError):
@@ -103,12 +191,45 @@ def validate_application_manifest(
         raise ApplicationUpdateError("Tệp khởi động ứng dụng không có trong danh sách tệp kê khai")
 
 
-def inspect_update_package(
+def _validate_delta_meta(
+    delta_meta: Any,
+    *,
+    manifest: dict[str, Any],
+    manifest_paths: set[str],
+) -> tuple[str, set[str]]:
+    if not isinstance(delta_meta, dict):
+        raise ApplicationUpdateError("Siêu dữ liệu delta_meta.json không hợp lệ")
+    if delta_meta.get("schema") != DELTA_META_SCHEMA or delta_meta.get("package_type") != "delta":
+        raise ApplicationUpdateError("Siêu dữ liệu gói delta không hợp lệ hoặc không được hỗ trợ")
+    base_version = str(delta_meta.get("base_version") or "").strip()
+    target_version = str(delta_meta.get("target_version") or "").strip()
+    if _version(base_version) >= _version(manifest["version"]):
+        raise ApplicationUpdateError("Phiên bản nền của gói delta phải cũ hơn phiên bản đích")
+    if target_version and target_version != manifest["version"]:
+        raise ApplicationUpdateError("Phiên bản đích trong delta_meta.json không khớp manifest.json")
+    raw_delta_files = delta_meta.get("delta_files")
+    if not isinstance(raw_delta_files, list):
+        raise ApplicationUpdateError("Danh sách delta_files trong gói delta không hợp lệ")
+    delta_files: set[str] = set()
+    for item in raw_delta_files:
+        if not isinstance(item, str):
+            raise ApplicationUpdateError("Đường dẫn trong delta_files phải là chuỗi")
+        normalized = _safe_relative_path(item, allow_executable=True)
+        if normalized in delta_files:
+            raise ApplicationUpdateError(f"Đường dẫn bị trùng trong delta_files: {normalized}")
+        if normalized not in manifest_paths:
+            raise ApplicationUpdateError(f"Tệp delta không có trong manifest.json: {normalized}")
+        delta_files.add(normalized)
+    return base_version, delta_files
+
+
+def _inspect_update_archive(
     update_path: str | os.PathLike[str],
     *,
     current_app_version: str,
     current_database_schema: int,
-) -> dict[str, Any]:
+    app_root: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], tuple[str, set[str]] | None]:
     try:
         with zipfile.ZipFile(update_path) as archive:
             manifest = json.loads(_read_member(archive, "manifest.json", MAX_MANIFEST_BYTES).decode("utf-8-sig"))
@@ -118,7 +239,27 @@ def inspect_update_package(
                 current_database_schema=current_database_schema,
             )
             names = {info.filename.replace("\\", "/") for info in archive.infolist() if not info.is_dir()}
-            expected = {"manifest.json", *(item["path"].replace("\\", "/") for item in manifest["files"])}
+            manifest_paths = {item["path"].replace("\\", "/") for item in manifest["files"]}
+            if DELTA_META_FILENAME in names:
+                delta_meta = json.loads(
+                    _read_member(archive, DELTA_META_FILENAME, MAX_MANIFEST_BYTES).decode("utf-8-sig")
+                )
+                base_version, delta_files = _validate_delta_meta(
+                    delta_meta,
+                    manifest=manifest,
+                    manifest_paths=manifest_paths,
+                )
+                expected = {"manifest.json", DELTA_META_FILENAME, *delta_files}
+                if names != expected:
+                    raise ApplicationUpdateError("Gói cập nhật delta có tệp bị thiếu hoặc không có trong kê khai")
+                if app_root is not None:
+                    base_manifest = Path(app_root).resolve() / "apps" / base_version / "manifest.json"
+                    if not base_manifest.is_file():
+                        raise ApplicationUpdateError(
+                            f"Không tìm thấy phiên bản nền {base_version} để áp dụng gói delta"
+                        )
+                return manifest, (base_version, delta_files)
+            expected = {"manifest.json", *manifest_paths}
             if names != expected:
                 raise ApplicationUpdateError("Bản cập nhật có tệp bị thiếu hoặc không có trong kê khai")
     except ApplicationUpdateError:
@@ -127,6 +268,22 @@ def inspect_update_package(
         raise ApplicationUpdateError(str(exc)) from exc
     except (zipfile.BadZipFile, UnicodeError, json.JSONDecodeError) as exc:
         raise ApplicationUpdateError("Bản cập nhật ứng dụng không hợp lệ hoặc đã bị hỏng") from exc
+    return manifest, None
+
+
+def inspect_update_package(
+    update_path: str | os.PathLike[str],
+    *,
+    current_app_version: str,
+    current_database_schema: int,
+    app_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    manifest, _delta = _inspect_update_archive(
+        update_path,
+        current_app_version=current_app_version,
+        current_database_schema=current_database_schema,
+        app_root=app_root,
+    )
     return manifest
 
 
@@ -137,12 +294,13 @@ def stage_application_update(
     current_app_version: str,
     current_database_schema: int,
 ) -> Path:
-    manifest = inspect_update_package(
+    root = Path(app_root).resolve()
+    manifest, delta_info = _inspect_update_archive(
         update_path,
         current_app_version=current_app_version,
         current_database_schema=current_database_schema,
+        app_root=root,
     )
-    root = Path(app_root).resolve()
     destination = root / "apps" / manifest["version"]
     if destination.exists():
         raise ApplicationUpdateError(f"Phiên bản ứng dụng đã được chuẩn bị trước đó: {manifest['version']}")
@@ -150,8 +308,35 @@ def stage_application_update(
     staging_parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="app-", dir=staging_parent))
     try:
-        safe_extract_zip(update_path, staging, artifact_kind="application")
-        verify_manifest_files(manifest, staging)
+        if delta_info is not None:
+            base_version, delta_files = delta_info
+            base_dir = (root / "apps" / base_version).resolve()
+            if not (base_dir / "manifest.json").is_file():
+                raise ApplicationUpdateError(
+                    f"Không tìm thấy phiên bản nền {base_version} để áp dụng gói delta"
+                )
+            staging_resolved = staging.resolve()
+            for entry in manifest["files"]:
+                relative = _safe_relative_path(entry["path"], allow_executable=True)
+                if relative in delta_files:
+                    continue
+                src_raw = base_dir / Path(relative)
+                if src_raw.is_symlink():
+                    raise ApplicationUpdateError(f"Tệp nền không hợp lệ (symlink): {relative}")
+                src_file = src_raw.resolve()
+                if base_dir not in src_file.parents or not src_file.is_file():
+                    raise ApplicationUpdateError(
+                        f"Thiếu tệp không đổi '{relative}' trong phiên bản nền {base_version}"
+                    )
+                dst_file = (staging / Path(relative)).resolve()
+                if staging_resolved not in dst_file.parents:
+                    raise ApplicationUpdateError(f"Đường dẫn đích không an toàn: {relative}")
+                _link_or_copy(src_file, dst_file)
+            safe_extract_zip(update_path, staging, artifact_kind="application", overwrite=True)
+            (staging / DELTA_META_FILENAME).unlink(missing_ok=True)
+        else:
+            safe_extract_zip(update_path, staging, artifact_kind="application")
+        verify_manifest_files(manifest, staging, reject_extra_files=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
         os.replace(staging, destination)
     except Exception:
@@ -244,6 +429,7 @@ def activate_staged_update(
     health_data_root: str | os.PathLike[str],
     runtime_root: str | os.PathLike[str] | None = None,
     health_runner: Callable[..., Any] = subprocess.run,
+    verify_files: bool = True,
 ) -> dict[str, Any]:
     root = Path(app_root).resolve()
     version_dir = root / "apps" / version
@@ -253,10 +439,11 @@ def activate_staged_update(
     manifest = _read_json(manifest_path)
     if manifest.get("version") != version or manifest.get("kind") != "application":
         raise ApplicationUpdateError("Thông tin nhận dạng trong tệp kê khai không khớp với thư mục phiên bản")
-    try:
-        verify_manifest_files(manifest, version_dir)
-    except ArtifactVerificationError as exc:
-        raise ApplicationUpdateError(str(exc)) from exc
+    if verify_files:
+        try:
+            verify_manifest_files(manifest, version_dir, reject_extra_files=True)
+        except ArtifactVerificationError as exc:
+            raise ApplicationUpdateError(str(exc)) from exc
     run_staged_health(version_dir, manifest, health_data_root=health_data_root, runner=health_runner)
     if runtime_root is not None:
         backup_runtime_databases(runtime_root, root / "backups", target_version=version)
@@ -320,29 +507,31 @@ def install_runtime_application_update(
         raise ApplicationUpdateError(str(exc)) from exc
 
     root = Path(app_root).resolve()
-    staged: Path | None = None
-    try:
-        staged = stage_application_update(
-            update_path,
-            root,
-            current_app_version=current_version,
-            current_database_schema=current_database_schema,
-        )
-        return activate_staged_update(
-            root,
-            staged.name,
-            health_data_root=health_data_root or (root / ".health"),
-            runtime_root=runtime_root,
-            health_runner=health_runner,
-        )
-    except ApplicationUpdateError:
-        if staged is not None:
-            shutil.rmtree(staged, ignore_errors=True)
-        raise
-    except Exception as exc:
-        if staged is not None:
-            shutil.rmtree(staged, ignore_errors=True)
-        raise ApplicationUpdateError("Cập nhật ứng dụng không thành công") from exc
+    with _acquire_install_root_mutex(root):
+        staged: Path | None = None
+        try:
+            staged = stage_application_update(
+                update_path,
+                root,
+                current_app_version=current_version,
+                current_database_schema=current_database_schema,
+            )
+            return activate_staged_update(
+                root,
+                staged.name,
+                health_data_root=health_data_root or (root / ".health"),
+                runtime_root=runtime_root,
+                health_runner=health_runner,
+                verify_files=False,
+            )
+        except ApplicationUpdateError:
+            if staged is not None:
+                shutil.rmtree(staged, ignore_errors=True)
+            raise
+        except Exception as exc:
+            if staged is not None:
+                shutil.rmtree(staged, ignore_errors=True)
+            raise ApplicationUpdateError("Cập nhật ứng dụng không thành công") from exc
 
 
 def resolve_current_entrypoint(app_root: str | os.PathLike[str]) -> Path:

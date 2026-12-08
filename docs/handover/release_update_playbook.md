@@ -192,6 +192,13 @@ quay `current.json` về `previous.json` sau khi xác nhận `apps/<version-cu>`
 file. Không hạ `latest.json` để ép downgrade; phát hành một version cao hơn có sửa
 lỗi hoặc cung cấp Setup đã kiểm tra để cài thủ công.
 
+## Cập nhật vi phân (Delta Update `.mpdelta` từ `0.1.11+`)
+
+- `MP2027_Portable.spec` bật `noarchive=True` (giữ `upx=False`) để mỗi `.pyc` thay đổi là một tệp riêng thay vì đóng nguyên khối `PYZ`.
+- Khi gọi `scripts/package_app.py --build-update`, có thể truyền `--delta-from <gói .mpupdate cũ>` (lặp lại được) hoặc `--delta-history-dir <thư mục chứa .mpupdate cũ>` (`--delta-max-bases 3`) để tự tạo thêm gói `.mpdelta` deterministic bên cạnh gói đầy đủ `.mpupdate`.
+- **Tương thích ngược với client `<= 0.1.10`:** `latest.json` luôn giữ đúng **7 trường gốc** (`schema`, `channel`, `version`, `package`, `sha256`, `size`, `notes`). Metadata của `.mpdelta` được ghi vào tệp sidecar `deltas.json` gắn chặt `version`, `full_package` và `full_sha256` (publish `.mpdelta` → `.mpupdate` → `deltas.json` → `latest.json` sau cùng).
+- Client `>= 0.1.11` tự ưu tiên `.mpdelta`, dựng `apps/<version>` bằng NTFS hardlink (`os.link`, fallback `shutil.copy2`), `unlink` trước khi giải nén tệp đổi, kiểm tra SHA-256 toàn cây **1 lần** trong `.staging`, dùng mutex theo `install_root`, và tự động fallback sang `.mpupdate` đầy đủ nếu gói delta không áp dụng được.
+
 ## Checklist bàn giao cho Agent
 
 - Đã đọc `AGENTS.md` và toàn bộ playbook này.

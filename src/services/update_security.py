@@ -20,6 +20,7 @@ from typing import Any
 MANIFEST_SCHEMA = 1
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
+MAX_ARTIFACT_FILES = 20_000
 FORBIDDEN_ARTIFACT_SUFFIXES = {".exe", ".dll", ".pyd", ".py", ".pyc", ".bat", ".cmd", ".ps1"}
 
 
@@ -139,12 +140,19 @@ def _safe_relative_path(raw_path: str, *, allow_executable: bool = False) -> str
     return pure.as_posix()
 
 
-def verify_manifest_files(manifest: dict[str, Any], artifact_root: str | os.PathLike[str]) -> None:
+def verify_manifest_files(
+    manifest: dict[str, Any],
+    artifact_root: str | os.PathLike[str],
+    *,
+    reject_extra_files: bool = False,
+) -> None:
     artifact_kind = str(manifest.get("kind", ""))
     validate_manifest(manifest, artifact_kind=artifact_kind)
     root = Path(artifact_root).resolve()
+    declared: set[str] = {"manifest.json"}
     for entry in manifest["files"]:
         relative = _safe_relative_path(entry["path"], allow_executable=artifact_kind == "application")
+        declared.add(relative)
         path = (root / Path(relative)).resolve()
         if root not in path.parents:
             raise ArtifactVerificationError(
@@ -164,6 +172,17 @@ def verify_manifest_files(manifest: dict[str, Any], artifact_root: str | os.Path
                 f"Nguyên nhân: Tệp {relative} bị thay đổi nội dung hoặc dung lượng so với thông tin trong manifest.json. "
                 "Cách xử lý: Đóng gói lại gói từ nguồn tệp nguyên bản không bị sửa đổi."
             )
+    if reject_extra_files:
+        for disk_file in root.rglob("*"):
+            if not disk_file.is_file():
+                continue
+            rel_disk = disk_file.relative_to(root).as_posix()
+            if rel_disk not in declared:
+                raise ArtifactVerificationError(
+                    f"Phát hiện tệp dư không có trong kê khai: {rel_disk}. "
+                    f"Nguyên nhân: Tệp {rel_disk} tồn tại trong thư mục giải nén nhưng không được khai báo trong manifest.json. "
+                    "Cách xử lý: Xóa tệp lạ và chuẩn bị lại gói cập nhật sạch."
+                )
 
 
 ZIP_COPY_BUFFER_BYTES = 1024 * 1024
@@ -187,6 +206,7 @@ def safe_extract_zip(
     target_dir: str | os.PathLike[str],
     *,
     artifact_kind: str = "content",
+    overwrite: bool = False,
 ) -> None:
     if artifact_kind not in {"content", "application"}:
         raise ArtifactVerificationError(
@@ -197,8 +217,21 @@ def safe_extract_zip(
     target = Path(target_dir).resolve()
     target.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive_path) as archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_ARTIFACT_FILES:
+            raise ArtifactVerificationError(
+                f"Số lượng mục trong gói vượt quá giới hạn cho phép ({len(infos)} > {MAX_ARTIFACT_FILES}). "
+                f"Nguyên nhân: Gói nén chứa quá nhiều tệp so với mức an toàn tối đa {MAX_ARTIFACT_FILES}. "
+                "Cách xử lý: Giảm số lượng tệp trong gói cập nhật."
+            )
         total = 0
-        for info in archive.infolist():
+        for info in infos:
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise ArtifactVerificationError(
+                    f"Không cho phép symbolic link trong gói nén: {info.filename}. "
+                    "Nguyên nhân: Mục nén mang thuộc tính liên kết tượng trưng (symlink). "
+                    "Cách xử lý: Loại bỏ symlink và đóng gói lại."
+                )
             if info.is_dir():
                 continue
             relative = _safe_relative_path(info.filename, allow_executable=artifact_kind == "application")
@@ -217,6 +250,9 @@ def safe_extract_zip(
                     "Cách xử lý: Đóng gói lại tệp nén mà không sử dụng đường dẫn tương đối thoát thư mục."
                 )
             destination.parent.mkdir(parents=True, exist_ok=True)
+            if overwrite:
+                # Always unlink before opening so extraction never mutates a hardlinked base file.
+                destination.unlink(missing_ok=True)
             try:
                 with archive.open(info) as source, open(destination, "xb") as output:
                     counted_source = _CountingReader(source)

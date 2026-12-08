@@ -389,8 +389,9 @@ def test_gui_update_button_scans_configured_sources_and_installs_latest(monkeypa
     monkeypatch.setattr(universal_app, "current_release_version", lambda: "0.1.0")
     monkeypatch.setattr(universal_app, "check_update_source", lambda _source: None)
 
-    def fake_discover(actual_sources, *, current_version, current_database_schema):
+    def fake_discover(actual_sources, *, current_version, current_database_schema, app_root=None):
         calls["discover"] = (actual_sources, current_version, current_database_schema)
+        calls["discover_app_root"] = app_root
         return candidate
 
     monkeypatch.setattr(universal_app, "discover_available_update", fake_discover)
@@ -445,6 +446,7 @@ def test_gui_update_button_scans_configured_sources_and_installs_latest(monkeypa
     universal_app.MPManagerApp.install_application_update(app)
 
     assert calls["discover"] == (sources, "0.1.0", universal_app.CURRENT_SCHEMA_VERSION)
+    assert calls["discover_app_root"] == tmp_path / "MP2027 Manager"
     assert calls["fetch"] == (candidate, universal_app.BASE_DIR)
     assert calls["install"] == (
         package_path,

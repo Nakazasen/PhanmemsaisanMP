@@ -81,6 +81,7 @@ dist/
 release_artifacts/
 installers/
 *.mpupdate
+*.mpdelta
 *.mpcontent
 *.spec
 !MP2027_Portable.spec
