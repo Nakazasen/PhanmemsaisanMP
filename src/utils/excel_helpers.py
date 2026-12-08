@@ -4,6 +4,8 @@ Cung cấp các hàm hỗ trợ đọc và chuẩn hóa sổ làm việc tài ch
 """
 import pandas as pd
 import openpyxl
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.formula import ArrayFormula
 import math
 from src.services.template_manifest import (
     layout_hub_sheet_name,
@@ -76,10 +78,50 @@ FORM_QLNN_PROTECTED_VALUES = (
     (36, 9114120009, "社内金利（在庫）", "在庫金利"),
 )
 FORM_PROFIT_SHEET_NAME = "採算表(VND)"
+FORM_PROFIT_USD_SHEET_NAME = "採算表(USD)"
 FORM_PROFIT_LOOKUP_KEY_ALIASES = {
-    "部外間接経費1": "部外間接1経費",
-    "部外間接経費2": "部外間接2経費",
+    "部外間接1経費": "部外間接経費1",
+    "部外間接2経費": "部外間接経費2",
 }
+FORM_TEMPLATE_MIN_COLUMNS = 19  # A:S (description column is S)
+FORM_TEMPLATE_TOTAL_HEADER = "合計"
+_ROW3_PROFIT_VLOOKUP_OLD = 'VLOOKUP($D$5&"経費",'
+_ROW3_PROFIT_VLOOKUP_NEW = (
+    'VLOOKUP(IF($D$5="部外間接1","部外間接経費1",'
+    'IF($D$5="部外間接2","部外間接経費2",$D$5&"経費")),'
+)
+
+
+def _formula_text(value: Any) -> str | None:
+    if isinstance(value, ArrayFormula):
+        return value.text if isinstance(value.text, str) else None
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _is_formula_cell(cell: Any) -> bool:
+    value = cell.value
+    if isinstance(value, ArrayFormula):
+        return True
+    return getattr(cell, "data_type", None) == "f" or (
+        isinstance(value, str) and value.lstrip().startswith("=")
+    )
+
+
+def _as_month_header_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _cell_contains_ref_error(value: Any) -> bool:
+    text = _formula_text(value)
+    return bool(text and "#REF!" in text)
 
 
 def normalize_form_output_contract(workbook: openpyxl.Workbook) -> dict[str, int | bool]:
@@ -95,25 +137,58 @@ def normalize_form_output_contract(workbook: openpyxl.Workbook) -> dict[str, int
             "form_contract_detected": False,
             "qlnn_cells_repaired": 0,
             "profit_lookup_keys_repaired": 0,
+            "row3_lookup_formulas_repaired": 0,
         }
 
     worksheet = workbook[find_hub_sheet_name(workbook)]
     qlnn_cells_repaired = 0
     for row, account, name, group in FORM_QLNN_PROTECTED_VALUES:
+        row_has_live_lookup = _is_formula_cell(worksheet.cell(row=row, column=3)) and _is_formula_cell(
+            worksheet.cell(row=row, column=4)
+        )
         for column, expected in ((2, account), (3, name), (4, group)):
             cell = worksheet.cell(row=row, column=column)
+            if column in (3, 4) and _is_formula_cell(cell):
+                continue
+            if row == 35 and column == 2 and cell.value is None and row_has_live_lookup:
+                continue
             if cell.value != expected:
                 cell.value = expected
                 qlnn_cells_repaired += 1
 
-    profit_sheet = workbook[FORM_PROFIT_SHEET_NAME]
     profit_lookup_keys_repaired = 0
-    for row in range(1, int(profit_sheet.max_row or 0) + 1):
-        cell = profit_sheet.cell(row=row, column=2)
-        replacement = FORM_PROFIT_LOOKUP_KEY_ALIASES.get(cell.value)
-        if replacement is not None:
-            cell.value = replacement
-            profit_lookup_keys_repaired += 1
+    for profit_name in (FORM_PROFIT_SHEET_NAME, FORM_PROFIT_USD_SHEET_NAME):
+        if profit_name not in workbook.sheetnames:
+            continue
+        profit_sheet = workbook[profit_name]
+        for row in range(1, int(profit_sheet.max_row or 0) + 1):
+            cell = profit_sheet.cell(row=row, column=2)
+            replacement = FORM_PROFIT_LOOKUP_KEY_ALIASES.get(cell.value)
+            if replacement is not None:
+                cell.value = replacement
+                profit_lookup_keys_repaired += 1
+
+    # Row-3 CHECK formulas compute `$D$5&"経費"` which yields `部外間接1経費` /
+    # `部外間接2経費` for indirect CCs.  Map those two keys to the canonical
+    # `勘定科目` / SUMIF labels (`部外間接経費1` / `部外間接経費2`) so both
+    # manufacturing SUMIF and indirect row-3 CHECK succeed without #N/A.
+    row3_lookup_formulas_repaired = 0
+    for column in FORM_TEMPLATE_MONTH_COLUMNS:
+        cell = worksheet.cell(row=3, column=column)
+        value = cell.value
+        if (
+            isinstance(value, ArrayFormula)
+            and isinstance(value.text, str)
+            and _ROW3_PROFIT_VLOOKUP_OLD in value.text
+        ):
+            cell.value = ArrayFormula(
+                ref=value.ref,
+                text=value.text.replace(_ROW3_PROFIT_VLOOKUP_OLD, _ROW3_PROFIT_VLOOKUP_NEW),
+            )
+            row3_lookup_formulas_repaired += 1
+        elif isinstance(value, str) and _ROW3_PROFIT_VLOOKUP_OLD in value:
+            cell.value = value.replace(_ROW3_PROFIT_VLOOKUP_OLD, _ROW3_PROFIT_VLOOKUP_NEW)
+            row3_lookup_formulas_repaired += 1
 
     calculation = getattr(workbook, "calculation", None)
     if calculation is not None:
@@ -125,6 +200,7 @@ def normalize_form_output_contract(workbook: openpyxl.Workbook) -> dict[str, int
         "form_contract_detected": True,
         "qlnn_cells_repaired": qlnn_cells_repaired,
         "profit_lookup_keys_repaired": profit_lookup_keys_repaired,
+        "row3_lookup_formulas_repaired": row3_lookup_formulas_repaired,
     }
 
 
@@ -138,16 +214,126 @@ def is_form_template_payload_value(cell: Any) -> bool:
     )
 
 
-def find_form_template_hygiene_issues(
+def find_form_template_structure_issues(
     workbook: openpyxl.Workbook,
     *,
     limit: int = 12,
 ) -> tuple[str, ...]:
+    """Validate mandatory FORM column structure and fail closed on #REF! errors.
+
+    Checks the 12 fiscal-month headers ``F4:Q4`` (4..12, 1..3), total header
+    ``R4 == '合計'``, ``#REF!`` errors within the calculation area ``A:R`` of
+    the hub sheet (ignoring unreferenced decorative note header cells such as
+    ``S5`` and far-right auxiliary columns such as ``BF:BK``), and ``#REF!``
+    errors on ``採算表(VND)`` and ``採算表(USD)``.  Does not require
+    ``S7 == '備考'`` because valid QLLN forms can leave it blank.
+    """
+    max_issues = max(int(limit), 1)
+    worksheet = workbook[find_hub_sheet_name(workbook)]
+    issues: list[str] = []
+
+    if int(worksheet.max_column or 0) < FORM_TEMPLATE_MIN_COLUMNS:
+        issues.append(
+            f"{worksheet.title} thiếu cột bắt buộc "
+            f"(tối thiểu {FORM_TEMPLATE_MIN_COLUMNS} cột A:S, hiện có {worksheet.max_column})"
+        )
+        if len(issues) >= max_issues:
+            return tuple(issues)
+
+    header_rows = list(
+        worksheet.iter_rows(min_row=4, max_row=4, min_col=6, max_col=18, values_only=True)
+    )
+    header_values = list(header_rows[0]) if header_rows else []
+    while len(header_values) < 13:
+        header_values.append(None)
+
+    expected_months = tuple(fiscal_month_order())
+    actual_months = tuple(_as_month_header_int(value) for value in header_values[:12])
+    if actual_months != expected_months:
+        issues.append(
+            f"{worksheet.title}!F4:Q4 thiếu hoặc sai thứ tự 12 cột tháng 4..3 "
+            f"(hiện có: {header_values[:12]})"
+        )
+        if len(issues) >= max_issues:
+            return tuple(issues)
+
+    total_header = str(header_values[12] or "").strip()
+    if total_header != FORM_TEMPLATE_TOTAL_HEADER:
+        issues.append(
+            f"{worksheet.title}!R4 phải là '{FORM_TEMPLATE_TOTAL_HEADER}' "
+            f"(hiện có: {header_values[12]!r})"
+        )
+        if len(issues) >= max_issues:
+            return tuple(issues)
+
+    hub_ref_count = 0
+    hub_ref_samples: list[str] = []
+    max_hub_row = int(worksheet.max_row or 0)
+    if max_hub_row >= 1:
+        for row_index, row in enumerate(
+            worksheet.iter_rows(
+                min_row=1,
+                max_row=max_hub_row,
+                min_col=1,
+                max_col=min(int(worksheet.max_column or 18), 18),
+                values_only=True,
+            ),
+            start=1,
+        ):
+            for col_index, value in enumerate(row, start=1):
+                if _cell_contains_ref_error(value):
+                    hub_ref_count += 1
+                    if len(hub_ref_samples) < 6:
+                        hub_ref_samples.append(
+                            f"{get_column_letter(col_index)}{row_index}"
+                        )
+    if hub_ref_count:
+        issues.append(
+            f"{worksheet.title}!A:R chứa {hub_ref_count} ô lỗi #REF! "
+            f"(VD: {', '.join(hub_ref_samples)})"
+        )
+        if len(issues) >= max_issues:
+            return tuple(issues)
+
+    for profit_name in (FORM_PROFIT_SHEET_NAME, FORM_PROFIT_USD_SHEET_NAME):
+        if profit_name not in workbook.sheetnames:
+            continue
+        profit_sheet = workbook[profit_name]
+        profit_ref_count = 0
+        profit_ref_samples: list[str] = []
+        for row_index, row in enumerate(profit_sheet.iter_rows(values_only=True), start=1):
+            for col_index, value in enumerate(row, start=1):
+                if _cell_contains_ref_error(value):
+                    profit_ref_count += 1
+                    if len(profit_ref_samples) < 6:
+                        profit_ref_samples.append(
+                            f"{get_column_letter(col_index)}{row_index}"
+                        )
+        if profit_ref_count:
+            issues.append(
+                f"{profit_name} chứa {profit_ref_count} ô lỗi #REF! "
+                f"(VD: {', '.join(profit_ref_samples)})"
+            )
+            if len(issues) >= max_issues:
+                return tuple(issues)
+
+    return tuple(issues[:max_issues])
+
+
+def find_form_template_hygiene_issues(
+    workbook: openpyxl.Workbook,
+    *,
+    limit: int = 12,
+    allow_prefilled_cost_center: bool = True,
+) -> tuple[str, ...]:
     """List concrete department data that must not ship in a reusable FORM.
 
     Structural labels in rows 1–29, formulas, styles and master sheets are not
-    considered contamination. The bounded result is suitable for user-facing
-    preflight messages without dumping workbook contents.
+    considered contamination.  A pre-filled cost center code in ``B5`` is
+    allowed by default because ``HubBuilder`` always overwrites ``B5`` with the
+    target cost center on the copied output workbook without mutating the
+    template.  The bounded result is suitable for user-facing preflight
+    messages without dumping workbook contents.
     """
     worksheet = workbook[find_hub_sheet_name(workbook)]
     layout_payload_start, layout_payload_columns = layout_payload_bounds(workbook)
@@ -158,7 +344,7 @@ def find_form_template_hygiene_issues(
             issue_cells.append(cell.coordinate)
         return len(issue_cells) >= max(int(limit), 1)
 
-    if record(worksheet["B5"]):
+    if not allow_prefilled_cost_center and record(worksheet["B5"]):
         return tuple(issue_cells)
 
     for row_index in FORM_TEMPLATE_INPUT_ROWS:
@@ -212,6 +398,23 @@ def read_exchange_rate_from_form(form_path: str) -> float:
     finally: wb.close()
 
 
+def write_exchange_rate_to_workbook(
+    workbook: openpyxl.Workbook,
+    exchange_rate: Any,
+    *,
+    sheet_name: str | None = None,
+) -> float:
+    """Set the effective rate in an already-open copied output workbook."""
+    rate = validate_exchange_rate(exchange_rate)
+    target_sheet = (
+        sheet_name
+        if sheet_name and sheet_name in workbook.sheetnames
+        else find_hub_sheet_name(workbook)
+    )
+    workbook[target_sheet]['B2'].value = rate
+    return rate
+
+
 def write_exchange_rate_to_form(form_path: str, exchange_rate: Any) -> float:
     """Set the effective rate in a copied output FORM without mutating its template."""
     rate = validate_exchange_rate(exchange_rate)
@@ -220,8 +423,7 @@ def write_exchange_rate_to_form(form_path: str, exchange_rate: Any) -> float:
         raise FileNotFoundError(f'Không tìm thấy FORM.xlsx tại {path}')
     wb = openpyxl.load_workbook(path)
     try:
-        sheet_name = find_hub_sheet_name(wb)
-        wb[sheet_name]['B2'].value = rate
+        write_exchange_rate_to_workbook(wb, rate)
         wb.save(path)
     finally:
         wb.close()

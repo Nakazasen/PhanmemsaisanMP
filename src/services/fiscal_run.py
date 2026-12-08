@@ -1200,6 +1200,12 @@ def _template_validation_error(path: str) -> str | None:
         if not any("内訳" in name or "採算" in name for name in workbook.sheetnames):
             return "FORM không có sheet chi tiết MP đúng cấu trúc."
         try:
+            structure_issues = excel_helpers.find_form_template_structure_issues(workbook)
+        except ValueError:
+            return "FORM không có sheet chi tiết MP đúng cấu trúc."
+        if structure_issues:
+            return "FORM sai hoặc hỏng cấu trúc: " + "; ".join(structure_issues) + "."
+        try:
             issue_cells = excel_helpers.find_form_template_hygiene_issues(workbook)
         except ValueError:
             return "FORM không có sheet chi tiết MP đúng cấu trúc."
@@ -1292,13 +1298,14 @@ def preflight_fiscal_run(
     notify("Đang kiểm tra FORM sạch và đúng cấu trúc...")
     template_error = _template_validation_error(context.template_path)
     if template_error:
+        is_structure_error = template_error.startswith("FORM sai hoặc hỏng cấu trúc:")
         issues.append(SourceIssue(
             "template",
             context.template_path,
             detect_fiscal_year(context.template_path),
             template_error,
-            "Chọn FORM sạch đúng FY; không dùng FORM còn mã phòng, nhân sự hoặc chi phí cũ.",
-            code="FORM_TEMPLATE_NOT_CLEAN",
+            "Chọn FORM sạch đúng cấu trúc 12 tháng (F4:Q4 = 4..3, R4 = 合計, không lỗi #REF!) và không còn nhân sự hoặc chi phí cũ.",
+            code="FORM_TEMPLATE_INVALID_STRUCTURE" if is_structure_error else "FORM_TEMPLATE_NOT_CLEAN",
         ))
     if context.exchange_rate <= 0 or not context.exchange_rate_source:
         issues.append(SourceIssue(

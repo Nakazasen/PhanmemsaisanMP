@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 
 import openpyxl
@@ -25,6 +26,8 @@ COMMON_COST_START_ROW = helpers.FORM_SHARED_COST_START_ROW
 MANUAL_SPECIAL_COST_SEPARATOR = "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
 FIRST_COST_COLUMN = 1
 LAST_COST_COLUMN = 20  # A:T, including account, visible months and note.
+
+logger = logging.getLogger(__name__)
 
 
 class ManualSpecialCostSectionError(ValueError):
@@ -297,6 +300,12 @@ def preserve_manual_special_cost_section(
         raise ManualSpecialCostSectionError(f"Không tìm thấy workbook kết quả: {output_path}")
 
     if source_workbook_path and has_saved_cost_row_order(source_workbook_path, normalized_cc):
+        logger.warning(
+            "CC %s has a saved per-CC cost row layout (_mp2027_output_cost_row_order) in %s; "
+            "restoring it overrides the global source-file block order.",
+            normalized_cc,
+            source_workbook_path,
+        )
         result = restore_cost_layout(
             output_path,
             normalized_cc,
@@ -309,6 +318,7 @@ def preserve_manual_special_cost_section(
             "manual_start_row": 0,
             "manual_end_row": 0,
             "source_workbook": str(source_workbook_path),
+            "used_saved_cost_row_order": True,
         }
 
     snapshot = None
@@ -375,4 +385,5 @@ def preserve_manual_special_cost_section(
         "manual_rows_preserved": len(manual_rows),
         "new_common_rows": 0,
         "source_workbook": str(source_workbook_path or ""),
+        "used_saved_cost_row_order": False,
     }

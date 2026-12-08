@@ -11,7 +11,11 @@ from typing import Any, Mapping
 
 import openpyxl
 
-from src.utils.excel_helpers import find_form_template_hygiene_issues, find_hub_sheet_name
+from src.utils.excel_helpers import (
+    find_form_template_hygiene_issues,
+    find_form_template_structure_issues,
+    find_hub_sheet_name,
+)
 
 
 @dataclass(frozen=True)
@@ -24,10 +28,11 @@ class FormInspection:
     sheet_names: tuple[str, ...]
     issue_cells: tuple[str, ...] = ()
     error: str = ""
+    structure_issues: tuple[str, ...] = ()
 
     @property
     def is_valid(self) -> bool:
-        return not self.error and not self.issue_cells
+        return not self.error and not self.issue_cells and not self.structure_issues
 
     def as_confirmation(self) -> dict[str, Any]:
         return {
@@ -58,13 +63,20 @@ def inspect_form(path: str | Path) -> FormInspection:
     try:
         try:
             hub_sheet_name = find_hub_sheet_name(workbook)
-            issue_cells = find_form_template_hygiene_issues(workbook)
+            structure_issues = find_form_template_structure_issues(workbook)
+            issue_cells = () if structure_issues else find_form_template_hygiene_issues(workbook)
         except (KeyError, ValueError):
             return FormInspection(
                 str(candidate), checksum, "", tuple(workbook.sheetnames), error="invalid_layout"
             )
         return FormInspection(
-            str(candidate), checksum, hub_sheet_name, tuple(workbook.sheetnames), issue_cells
+            str(candidate),
+            checksum,
+            hub_sheet_name,
+            tuple(workbook.sheetnames),
+            issue_cells,
+            error="invalid_structure" if structure_issues else "",
+            structure_issues=structure_issues,
         )
     finally:
         workbook.close()

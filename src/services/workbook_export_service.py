@@ -11,7 +11,15 @@ from typing import Protocol
 
 
 class WorkbookExportOwner(Protocol):
-    def _export_to_template_legacy(self, template_path: str, output_path: str, cc_code: object | None = None, sheet_name: str | None = None, start_row: int = 168) -> bool: ...
+    def _export_to_template_legacy(
+        self,
+        template_path: str,
+        output_path: str,
+        cc_code: object | None = None,
+        sheet_name: str | None = None,
+        start_row: int = 168,
+        exchange_rate: float | None = None,
+    ) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -21,6 +29,7 @@ class WorkbookExportRequest:
     cc_code: object | None = None
     sheet_name: str | None = None
     start_row: int = 168
+    exchange_rate: float | None = None
 
 
 class WorkbookExportService:
@@ -33,4 +42,5 @@ class WorkbookExportService:
             cc_code=request.cc_code,
             sheet_name=request.sheet_name,
             start_row=request.start_row,
+            exchange_rate=request.exchange_rate,
         )

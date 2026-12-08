@@ -311,19 +311,27 @@ def test_form_hygiene_ignores_structure_and_formulas_but_detects_payload(tmp_pat
     worksheet = workbook["内訳ﾘｽﾄ(4～3月)"]
     try:
         assert excel_helpers.find_form_template_hygiene_issues(workbook) == ()
+        # Pre-filled B5 is allowed by default (QLLN FY2028 forms ship with B5 filled;
+        # HubBuilder overwrites B5 on the copied output without mutating the template).
         worksheet["B5"] = 1412000006
+        assert excel_helpers.find_form_template_hygiene_issues(workbook) == ()
+        assert excel_helpers.find_form_template_hygiene_issues(
+            workbook, allow_prefilled_cost_center=False
+        ) == ("B5",)
         worksheet["G9"] = 42
         worksheet["T38"] = "WBS-OLD"
         assert excel_helpers.find_form_template_hygiene_issues(workbook) == (
-            "B5",
             "G9",
             "T38",
         )
+        assert excel_helpers.find_form_template_hygiene_issues(
+            workbook, allow_prefilled_cost_center=False
+        ) == ("B5", "G9", "T38")
     finally:
         workbook.close()
 
 
-def test_fiscal_preflight_blocks_form_with_old_department_payload(tmp_path):
+def test_fiscal_preflight_allows_prefilled_b5_and_blocks_old_department_payload(tmp_path):
     template_path = tmp_path / "docs" / "MP2027" / "FORM.xlsx"
     template_path.parent.mkdir(parents=True)
     _write_hygiene_test_form(template_path)
@@ -333,10 +341,163 @@ def test_fiscal_preflight_blocks_form_with_old_department_payload(tmp_path):
     workbook.close()
 
     context = create_fiscal_run_context(2027, template_path=template_path, base_dir=tmp_path)
-    report = preflight_fiscal_run(context)
-    template_issues = [issue for issue in report.issues if issue.category == "template"]
+    clean_report = preflight_fiscal_run(context)
+    assert [issue for issue in clean_report.issues if issue.category == "template"] == []
+
+    workbook = openpyxl.load_workbook(template_path)
+    workbook["内訳ﾘｽﾄ(4～3月)"]["G9"] = 42
+    workbook["内訳ﾘｽﾄ(4～3月)"]["T38"] = "WBS-OLD"
+    workbook.save(template_path)
+    workbook.close()
+
+    dirty_report = preflight_fiscal_run(context)
+    template_issues = [issue for issue in dirty_report.issues if issue.category == "template"]
 
     assert len(template_issues) == 1
     assert template_issues[0].code == "FORM_TEMPLATE_NOT_CLEAN"
-    assert "B5" in template_issues[0].reason
+    assert "G9" in template_issues[0].reason
+    assert "T38" in template_issues[0].reason
     assert "FORM sạch" in template_issues[0].action
+
+
+def test_form_structure_validation_allows_blank_s7_and_unreferenced_ref_but_blocks_corrupted_form(tmp_path):
+    valid_path = tmp_path / "FORM_63_like.xlsx"
+    _write_hygiene_test_form(valid_path)
+    workbook = openpyxl.load_workbook(valid_path)
+    ws = workbook["内訳ﾘｽﾄ(4～3月)"]
+    ws["B5"] = 1412000096
+    ws["S7"] = None  # Like valid 63.KDTVN
+    ws["S5"] = "#REF!"  # Like unreferenced decorative cell in 31.KDTVN / 35.KDTVN
+    ws["BF31"] = "=#REF!"  # Like unreferenced far-right auxiliary column in 01.KDTVN
+    workbook.save(valid_path)
+    workbook.close()
+
+    wb_check = openpyxl.load_workbook(valid_path, read_only=True, data_only=False)
+    try:
+        assert excel_helpers.find_form_template_structure_issues(wb_check) == ()
+    finally:
+        wb_check.close()
+    assert _validate_selected_template(str(valid_path), 2028) is None
+
+    broken_path = tmp_path / "docs" / "MP2028" / "FORM_broken.xlsx"
+    broken_path.parent.mkdir(parents=True)
+    _write_hygiene_test_form(broken_path)
+    workbook = openpyxl.load_workbook(broken_path)
+    ws = workbook["内訳ﾘｽﾄ(4～3月)"]
+    ws["F4"] = "合計"
+    ws["R4"] = None
+    ws["D3"] = "=#REF!"
+    workbook["採算表(VND)"]["C14"] = "=SUM(#REF!)"
+    workbook.save(broken_path)
+    workbook.close()
+
+    err = _validate_selected_template(str(broken_path), 2028)
+    assert err is not None
+    assert "F4:Q4" in err
+    assert "R4" in err
+    assert "#REF!" in err
+
+    context = create_fiscal_run_context(2028, template_path=broken_path, base_dir=tmp_path)
+    report = preflight_fiscal_run(context)
+    template_issues = [issue for issue in report.issues if issue.category == "template"]
+    assert len(template_issues) == 1
+    assert template_issues[0].code == "FORM_TEMPLATE_INVALID_STRUCTURE"
+    assert "F4:Q4" in template_issues[0].reason
+    assert "採算表(VND)" in template_issues[0].reason
+
+
+def test_staffing_selection_changed_ignores_partial_fiscal_year_and_browse_passes_fy(monkeypatch, tmp_path):
+    from src import universal_app
+
+    class Var:
+        def __init__(self, value=""):
+            self.value = value
+
+        def get(self):
+            return self.value
+
+        def set(self, value):
+            self.value = value
+
+    ensured = []
+    saved = []
+
+    class DummyProject:
+        def ensure_fiscal_year(self, fy):
+            ensured.append(fy)
+            return True
+
+        def fiscal_paths(self, fy):
+            return type(
+                "Paths",
+                (),
+                {
+                    "template_path": str(tmp_path / f"MP{fy}" / "FORM.xlsx"),
+                    "source_dir": str(tmp_path / f"MP{fy}"),
+                    "headcount_source_dir": str(tmp_path / f"FY{fy}"),
+                },
+            )()
+
+        def save(self):
+            saved.append(True)
+
+    app = object.__new__(MPManagerApp)
+    app.project = DummyProject()
+    app.fiscal_year = Var("")
+    app.template_path = Var("")
+    app.source_dir = Var("")
+    app.headcount_source_dir = Var("")
+    app.exchange_rate = Var("")
+    app._refresh_fiscal_year_labels = lambda: None
+    app._mark_preflight_stale = lambda: None
+
+    for partial in ("", "2", "20", "202", "1999", "2101", "202a"):
+        app.fiscal_year.set(partial)
+        app._on_staffing_selection_changed()
+    assert ensured == []
+    assert saved == []
+
+    app.fiscal_year.set("2028")
+    app._on_staffing_selection_changed()
+    assert ensured == [2028]
+    assert saved == [True]
+
+    seen_calls = []
+    monkeypatch.setattr(universal_app.filedialog, "askopenfilename", lambda **_kw: str(tmp_path / "f.xlsx"))
+    monkeypatch.setattr(universal_app.filedialog, "askdirectory", lambda **_kw: str(tmp_path))
+    monkeypatch.setattr(universal_app.messagebox, "showerror", lambda *_a: None)
+    monkeypatch.setattr(
+        universal_app,
+        "_validate_selected_template",
+        lambda path, fy=2027: seen_calls.append(("tpl", path, fy)) or "stop",
+    )
+    monkeypatch.setattr(
+        universal_app,
+        "_validate_selected_source_dir",
+        lambda path, fy=2027: seen_calls.append(("src", path, fy)) or "stop",
+    )
+    app.browse_template()
+    app.browse_source_dir()
+    assert seen_calls == [
+        ("tpl", str(tmp_path / "f.xlsx"), 2028),
+        ("src", str(tmp_path), 2028),
+    ]
+
+
+def test_form_structure_validation_rejects_ref_error_in_usd_profit_sheet(tmp_path):
+    broken_usd = tmp_path / "FORM_broken_usd.xlsx"
+    _write_hygiene_test_form(broken_usd)
+    wb = openpyxl.load_workbook(broken_usd)
+    usd = wb["採算表(USD)"] if "採算表(USD)" in wb.sheetnames else wb.create_sheet("採算表(USD)")
+    usd["C62"] = "=ROUNDUP(#REF!/$N$1,2)"
+    wb.save(broken_usd)
+    wb.close()
+
+    wb_ro = openpyxl.load_workbook(broken_usd, read_only=True, data_only=False)
+    try:
+        issues = excel_helpers.find_form_template_structure_issues(wb_ro)
+    finally:
+        wb_ro.close()
+    assert any("採算表(USD)" in item and "#REF!" in item for item in issues)
+    err = _validate_selected_template(str(broken_usd), 2028)
+    assert err is not None and "採算表(USD)" in err

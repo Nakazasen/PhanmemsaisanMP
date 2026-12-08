@@ -207,6 +207,8 @@ def _restore_manual_special_cost_section(
         detail=t(detail_key),
         new_common=result.get("new_common_rows", 0),
     ))
+    if result.get("used_saved_cost_row_order"):
+        log_callback(t("manual_special_override_warning", cc=result["cc_code"]))
     return result
 
 
@@ -1309,7 +1311,10 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             if paths
         }
         builder = HubBuilder(
-            conn, fiscal_year=fiscal_year, source_file_by_category=source_file_by_category
+            conn,
+            fiscal_year=fiscal_year,
+            source_file_by_category=source_file_by_category,
+            exchange_rate=exchange_rate,
         )
 
         resolved = run_context.resolved_sources

@@ -415,3 +415,120 @@ def test_normalize_row_retains_valid_filename_when_category_empty(tmp_path):
     assert normalized["status"] == "needs_review"
     assert normalized["category"] == ""
 
+
+def test_merge_manifest_appends_new_files_after_saved_order_and_returns_sorted(monkeypatch, tmp_path):
+    from src.utils import source_manifest
+
+    for name in ("z_birthday.xlsx", "m_facility.xlsx", "a_new_ga.xlsx"):
+        (tmp_path / name).write_bytes(b"fixture")
+
+    detected = [
+        {
+            "order": "1",
+            "category": "facility",
+            "filename": "m_facility.xlsx",
+            "enabled": "1",
+            "description": "Facility",
+            "status": "recognized",
+            "detection_method": "structure",
+            "signature": "sig-fac",
+            "reason": "ok",
+            "_path": str((tmp_path / "m_facility.xlsx").resolve()),
+        },
+        {
+            "order": "2",
+            "category": "ga",
+            "filename": "a_new_ga.xlsx",
+            "enabled": "1",
+            "description": "GA",
+            "status": "recognized",
+            "detection_method": "structure",
+            "signature": "sig-ga",
+            "reason": "ok",
+            "_path": str((tmp_path / "a_new_ga.xlsx").resolve()),
+        },
+        {
+            "order": "3",
+            "category": "birthday",
+            "filename": "z_birthday.xlsx",
+            "enabled": "1",
+            "description": "Birthday",
+            "status": "recognized",
+            "detection_method": "structure",
+            "signature": "sig-bd",
+            "reason": "ok",
+            "_path": str((tmp_path / "z_birthday.xlsx").resolve()),
+        },
+    ]
+    monkeypatch.setattr(source_manifest, "detect_source_files", lambda _dir: [dict(r) for r in detected])
+
+    # Pass saved entries out of order on purpose (birthday=1, facility=5).
+    saved = [
+        {**detected[0], "order": "5"},
+        {**detected[2], "order": "1"},
+    ]
+
+    merged = merge_manifest_with_detected(str(tmp_path), saved)
+    assert [(row["order"], row["filename"]) for row in merged] == [
+        ("1", "z_birthday.xlsx"),
+        ("2", "m_facility.xlsx"),
+        ("3", "a_new_ga.xlsx"),
+    ]
+
+
+def test_fast_manifest_inventory_appends_new_files_after_saved_order_and_returns_sorted(tmp_path):
+    from src.utils.source_manifest import write_source_manifest_xlsx
+
+    for name in ("z_first.xlsx", "b_second.xlsx", "a_newly_dropped.xlsx"):
+        (tmp_path / name).write_bytes(b"fixture")
+
+    write_source_manifest_xlsx(
+        str(tmp_path),
+        [
+            {"order": "10", "category": "ga", "filename": "b_second.xlsx", "enabled": "1", "status": "recognized"},
+            {"order": "2", "category": "birthday", "filename": "z_first.xlsx", "enabled": "1", "status": "recognized"},
+        ],
+    )
+
+    rows = read_source_manifest_inventory_fast(str(tmp_path))
+    assert [(row["order"], row["filename"]) for row in rows] == [
+        ("1", "z_first.xlsx"),
+        ("2", "b_second.xlsx"),
+        ("3", "a_newly_dropped.xlsx"),
+    ]
+
+
+def test_manifest_merge_and_fast_keep_unnumbered_and_missing_saved_entries_before_new_files(tmp_path):
+    import openpyxl
+
+    for name in ("alpha.xlsx", "beta.xlsx", "aaa_gamma.xlsx", "brand_new.xlsx"):
+        wb = openpyxl.Workbook()
+        wb.save(tmp_path / name)
+        wb.close()
+
+    mwb = openpyxl.Workbook()
+    mws = mwb.active
+    mws.title = "source_file_order"
+    mws.append(
+        ["order", "category", "filename", "enabled", "description", "status", "detection_method", "signature", "reason"]
+    )
+    mws.append(["10000", "", "beta.xlsx", "0", "", "needs_review", "manual", "", ""])
+    mws.append(["1", "", "alpha.xlsx", "0", "", "needs_review", "manual", "", ""])
+    mws.append(["", "", "aaa_gamma.xlsx", "0", "", "needs_review", "manual", "", ""])
+    mws.append(["", "", "missing_saved.xlsx", "0", "", "needs_review", "manual", "", ""])
+    mwb.save(tmp_path / "source_file_order.xlsx")
+    mwb.close()
+
+    expected = [
+        ("1", "alpha.xlsx"),
+        ("2", "beta.xlsx"),
+        ("3", "aaa_gamma.xlsx"),
+        ("4", "missing_saved.xlsx"),
+        ("5", "brand_new.xlsx"),
+    ]
+    fast_rows = read_source_manifest_inventory_fast(str(tmp_path))
+    assert [(row["order"], row["filename"]) for row in fast_rows] == expected
+
+    merged_rows = merge_manifest_with_detected(str(tmp_path))
+    assert [(row["order"], row["filename"]) for row in merged_rows] == expected
+

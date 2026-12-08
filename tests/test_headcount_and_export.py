@@ -452,13 +452,99 @@ class TestExportIntegrityGuard(unittest.TestCase):
                     workbook[FORM_PROFIT_SHEET_NAME].cell(row=row, column=2).value
                     for row in range(1, workbook[FORM_PROFIT_SHEET_NAME].max_row + 1)
                 }
-                self.assertTrue(set(FORM_PROFIT_LOOKUP_KEY_ALIASES.values()).issubset(profit_keys))
-                self.assertTrue(set(FORM_PROFIT_LOOKUP_KEY_ALIASES).isdisjoint(profit_keys))
+                self.assertEqual(
+                    FORM_PROFIT_LOOKUP_KEY_ALIASES,
+                    {
+                        "部外間接1経費": "部外間接経費1",
+                        "部外間接2経費": "部外間接経費2",
+                    },
+                )
+                self.assertTrue({"部外間接経費1", "部外間接経費2"}.issubset(profit_keys))
+                self.assertTrue({"部外間接1経費", "部外間接2経費"}.isdisjoint(profit_keys))
                 self.assertEqual(workbook.calculation.calcMode, "auto")
                 self.assertTrue(workbook.calculation.fullCalcOnLoad)
                 self.assertTrue(workbook.calculation.forceFullCalc)
+                f3_val = worksheet["F3"].value
+                f3_text = getattr(f3_val, "text", f3_val)
+                if isinstance(f3_text, str) and "VLOOKUP(" in f3_text:
+                    self.assertIn('"部外間接1","部外間接経費1"', f3_text)
+                    self.assertIn('"部外間接2","部外間接経費2"', f3_text)
             finally:
                 workbook.close()
+        finally:
+            conn.close()
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_export_writes_effective_exchange_rate_to_b2_and_preserves_dynamic_qlnn_formulas(self):
+        conn = _mk_conn()
+        cc_code = _seed_cc(conn, code="1412000004") if "code" in _seed_cc.__code__.co_varnames else _seed_cc(conn)
+        tmpdir = _mk_tmpdir()
+        try:
+            conn.execute(
+                """
+                INSERT INTO fact_input_data
+                (source, period, amount_vnd, cc_code, account_code, description)
+                VALUES ('manual_special', '202604', 1000, ?, 5005136291, 'manual cost')
+                """,
+                (cc_code,),
+            )
+            conn.commit()
+            _seed_complete_staffing_time(conn, cc_code)
+            canonical_template = Path(__file__).resolve().parents[1] / "docs" / "MP2027" / "FORM.xlsx"
+            qlnn_template = tmpdir / "01.KDTVN_like.xlsx"
+            output_path = tmpdir / "MP_CC_1412000004.xlsx"
+            shutil.copy2(canonical_template, qlnn_template)
+
+            wb = openpyxl.load_workbook(qlnn_template)
+            try:
+                ws = wb[find_hub_sheet_name(wb)]
+                ws["B2"] = None  # Like FY2028 QLLN form
+                ws["B5"] = 1412000099  # Pre-filled CC on source form
+                for row in range(31, 37):
+                    ws.cell(row=row, column=3).value = (
+                        f'=IFERROR(VLOOKUP($B{row},勘定科目!$A:$E,2,0),"")'
+                    )
+                    ws.cell(row=row, column=4).value = (
+                        f'=IF(C{row}="","",VLOOKUP($B{row},勘定科目!$A:$E,4,0))'
+                    )
+                ws["B35"] = None
+                wb[FORM_PROFIT_SHEET_NAME]["B62"] = "部外間接1経費"
+                wb[FORM_PROFIT_SHEET_NAME]["B63"] = "部外間接2経費"
+                wb.save(qlnn_template)
+            finally:
+                wb.close()
+
+            self.assertTrue(
+                HubBuilder(conn, fiscal_year=2027, exchange_rate=26500).export_to_template(
+                    str(qlnn_template), str(output_path), cc_code=cc_code
+                )
+            )
+
+            # Template must stay completely untouched.
+            tpl_wb = openpyxl.load_workbook(qlnn_template, data_only=False)
+            try:
+                tpl_ws = tpl_wb[find_hub_sheet_name(tpl_wb)]
+                self.assertIsNone(tpl_ws["B2"].value)
+                self.assertEqual(tpl_ws["B5"].value, 1412000099)
+            finally:
+                tpl_wb.close()
+
+            out_wb = openpyxl.load_workbook(output_path, data_only=False)
+            try:
+                out_ws = out_wb[find_hub_sheet_name(out_wb)]
+                self.assertEqual(out_ws["B2"].value, 26500.0)
+                self.assertEqual(str(out_ws["B5"].value), str(cc_code))
+                self.assertIsNone(out_ws["B35"].value)
+                for row in range(31, 37):
+                    self.assertTrue(str(out_ws.cell(row=row, column=3).value).startswith("="))
+                    self.assertTrue(str(out_ws.cell(row=row, column=4).value).startswith("="))
+                self.assertEqual(out_wb[FORM_PROFIT_SHEET_NAME]["B62"].value, "部外間接経費1")
+                self.assertEqual(out_wb[FORM_PROFIT_SHEET_NAME]["B63"].value, "部外間接経費2")
+                if "採算表(USD)" in out_wb.sheetnames:
+                    self.assertEqual(out_wb["採算表(USD)"]["B62"].value, "部外間接経費1")
+                    self.assertEqual(out_wb["採算表(USD)"]["B63"].value, "部外間接経費2")
+            finally:
+                out_wb.close()
         finally:
             conn.close()
             shutil.rmtree(tmpdir, ignore_errors=True)

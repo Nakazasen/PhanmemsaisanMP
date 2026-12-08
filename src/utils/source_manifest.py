@@ -125,12 +125,12 @@ def _normalize_row(row: dict[str, object], base_dir: Path) -> dict[str, str] | N
 
 
 def _sort_entries(entries: list[dict[str, str]]) -> list[dict[str, str]]:
-    def order_key(row: dict[str, str]) -> tuple[int, str]:
+    def order_key(row: dict[str, str]) -> tuple[int, int, str]:
         try:
             order = int(str(row.get("order", "")).strip())
+            return 0, order, str(row.get("filename", "")).lower()
         except ValueError:
-            order = 9999
-        return order, str(row.get("filename", "")).lower()
+            return 1, 0, str(row.get("filename", "")).lower()
 
     return sorted(entries, key=order_key)
 
@@ -679,20 +679,26 @@ def merge_manifest_with_detected(
                     }
                 )
 
-        merged_row["order"] = _clean_manifest_cell_str(row.get("order")) or merged_row.get("order", "")
+        merged_row["order"] = _clean_manifest_cell_str(row.get("order"))
         merged_row["_path"] = str((base_dir / filename).resolve())
         merged.append(merged_row)
         seen.add(key)
 
-    for row in detected:
+    sorted_merged = _sort_entries(merged)
+    for index, item in enumerate(sorted_merged, start=1):
+        item["order"] = str(index)
+
+    next_order = len(sorted_merged) + 1
+    for row in _sort_entries(detected):
         key = row["filename"].casefold()
         if key not in seen:
-            merged.append(row)
+            new_row = dict(row)
+            new_row["order"] = str(next_order)
+            next_order += 1
+            sorted_merged.append(new_row)
             seen.add(key)
 
-    for index, row in enumerate(_sort_entries(merged), start=1):
-        row["order"] = str(index)
-    return merged
+    return sorted_merged
 
 
 def write_source_manifest_xlsx(source_dir: str | None, entries: list[dict[str, str]]) -> str:
@@ -769,13 +775,18 @@ def read_source_manifest_inventory_fast(source_dir: str | None) -> list[dict[str
         entries.append(row)
         seen.add(key)
 
+    sorted_entries = _sort_entries(entries)
+    for index, item in enumerate(sorted_entries, start=1):
+        item["order"] = str(index)
+
+    next_order = len(sorted_entries) + 1
     for candidate in candidates:
         key = candidate.name.casefold()
         if key in seen:
             continue
-        entries.append(
+        sorted_entries.append(
             {
-                "order": "",
+                "order": str(next_order),
                 "category": "",
                 "filename": candidate.name,
                 "enabled": "0",
@@ -787,11 +798,10 @@ def read_source_manifest_inventory_fast(source_dir: str | None) -> list[dict[str
                 "_path": str(candidate.resolve()),
             }
         )
+        next_order += 1
         seen.add(key)
 
-    for index, row in enumerate(_sort_entries(entries), start=1):
-        row["order"] = str(index)
-    return entries
+    return sorted_entries
 
 
 def _manifest_inventory_fingerprint(base_dir: Path) -> tuple[tuple[str, int, int], ...]:

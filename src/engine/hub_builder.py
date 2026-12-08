@@ -20,6 +20,10 @@ from openpyxl.utils import get_column_letter
 
 from src.engine.account_resolver import AccountResolutionError, resolve_account_code_for_connection
 from src.engine.column_s_normalizer import normalize_output_description_column_s
+from src.engine.complete_v1_source_order_writer import (
+    clear_staged_source_group_metadata,
+    set_staged_source_group_metadata,
+)
 from src.engine.output_mode import OutputGroupSpec, get_default_output_group_specs
 from src.parsers.fixed_assets import CATEGORY_SPECS, INTEREST_ACCOUNT
 from src.services.workbook_export_service import WorkbookExportRequest, WorkbookExportService
@@ -139,10 +143,21 @@ class HubBuilder:
     xây dựng các khối công thức/dữ liệu và xuất ra file Excel HUB dựa trên mẫu FORM.xlsx.
     """
 
-    def __init__(self, conn: sqlite3.Connection, fiscal_year: int = 2027, source_file_by_category: dict[str, str] | None = None):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        fiscal_year: int = 2027,
+        source_file_by_category: dict[str, str] | None = None,
+        exchange_rate: float | None = None,
+    ):
         self.conn = conn
         self.fiscal_year = fiscal_year
         self.source_file_by_category = dict(source_file_by_category or {})
+        self.exchange_rate: float | None = (
+            helpers.validate_exchange_rate(exchange_rate)
+            if exchange_rate is not None
+            else None
+        )
         self.fy_months = helpers.get_fy_months(fiscal_year)
         self.rule_unit_price_by_source = self._load_rule_unit_price_by_source()
         self.rule_identity_by_source = self._load_rule_identity_by_source()
@@ -1181,6 +1196,7 @@ class HubBuilder:
             worksheet.cell(row=row_index, column=ACCOUNT_COL).value = None
             worksheet.cell(row=row_index, column=DESCRIPTION_COL).value = None
             worksheet.cell(row=row_index, column=TOTAL_COL).value = None
+            clear_staged_source_group_metadata(worksheet.cell(row=row_index, column=WBS_COL))
             self._clear_visible_months(worksheet, row_index)
             return
         total_vnd_by_period: dict[str, float] = {}
@@ -1246,6 +1262,9 @@ class HubBuilder:
             total_amount = float(total_vnd_by_period.get(period, 0.0))
             cell.value = int(round(total_amount)) if total_amount else None
         worksheet.cell(row=row_index, column=TOTAL_COL, value=f"=SUM(F{row_index}:Q{row_index})")
+        set_staged_source_group_metadata(
+            worksheet.cell(row=row_index, column=WBS_COL), 2, IT_SYSTEM_DEFAULT_ROW
+        )
 
     def _write_fixed_rows_legacy(self, worksheet, cc_code: int) -> None:
         fixed_account_codes = {
@@ -1454,16 +1473,25 @@ class HubBuilder:
         if self._series_has_output(gas_series):
             _set_fixed_row(recurring_rows["gas"], FIXED_ROW_DESCRIPTIONS[46])
             self._write_prev_month_headcount_formula_series(worksheet, recurring_rows["gas"], gas_series, cc_code, "Tiền gas")
+            set_staged_source_group_metadata(
+                worksheet.cell(row=recurring_rows["gas"], column=WBS_COL), 3, 46
+            )
 
         legacy_cleaning_series = self._ga_unit_price_series(("清掃費", "chi ph\u00ed l\u00e0m s\u1ea1ch|headcount_per_person"))
         if self._series_has_output(legacy_cleaning_series):
             _set_fixed_row(recurring_rows["cleaning"], FIXED_ROW_DESCRIPTIONS[51])
             self._write_prev_month_headcount_formula_series(worksheet, recurring_rows["cleaning"], legacy_cleaning_series, cc_code, "Chi phí làm sạch")
+            set_staged_source_group_metadata(
+                worksheet.cell(row=recurring_rows["cleaning"], column=WBS_COL), 3, 51
+            )
 
         cleaning_series = self._ga_unit_price_series(("cleaning|headcount_per_person",))
         if self._series_has_output(cleaning_series):
             _set_fixed_row(recurring_rows["cleaning"], FIXED_ROW_DESCRIPTIONS[51])
             self._write_prev_month_headcount_formula_series(worksheet, recurring_rows["cleaning"], cleaning_series, cc_code, "Chi phí làm sạch")
+            set_staged_source_group_metadata(
+                worksheet.cell(row=recurring_rows["cleaning"], column=WBS_COL), 3, 51
+            )
 
         handwash_series = self._ga_unit_price_series(
             ("手洗い洗剤", "nuoc rua tay|headcount_per_person", "nước rửa tay|headcount_per_person")
@@ -1471,6 +1499,9 @@ class HubBuilder:
         if self._series_has_output(handwash_series):
             _set_fixed_row(recurring_rows["handwash"], FIXED_ROW_DESCRIPTIONS[48])
             self._write_prev_month_headcount_formula_series(worksheet, recurring_rows["handwash"], handwash_series, cc_code, "Nước rửa tay")
+            set_staged_source_group_metadata(
+                worksheet.cell(row=recurring_rows["handwash"], column=WBS_COL), 3, 48
+            )
 
         toilet_paper_series = self._ga_unit_price_series(
             ("トイレットペーパー", "giay ve sinh|headcount_per_person", "giấy vệ sinh|headcount_per_person")
@@ -1478,6 +1509,9 @@ class HubBuilder:
         if self._series_has_output(toilet_paper_series):
             _set_fixed_row(recurring_rows["toilet_paper"], FIXED_ROW_DESCRIPTIONS[49])
             self._write_prev_month_headcount_formula_series(worksheet, recurring_rows["toilet_paper"], toilet_paper_series, cc_code, "Giấy vệ sinh")
+            set_staged_source_group_metadata(
+                worksheet.cell(row=recurring_rows["toilet_paper"], column=WBS_COL), 3, 49
+            )
 
         building_depr_series = self._month_series(
             cc_code,
@@ -1805,6 +1839,7 @@ class HubBuilder:
         cc_code: Optional[object] = None,
         sheet_name: Optional[str] = None,
         start_row: int = APPEND_START_ROW,
+        exchange_rate: float | None = None,
     ) -> bool:
         """Export one CC workbook through the dedicated lifecycle coordinator."""
         return WorkbookExportService().export(
@@ -1815,6 +1850,7 @@ class HubBuilder:
                 cc_code=cc_code,
                 sheet_name=sheet_name,
                 start_row=start_row,
+                exchange_rate=exchange_rate,
             ),
         )
 
@@ -1825,6 +1861,7 @@ class HubBuilder:
         cc_code: Optional[object] = None,
         sheet_name: Optional[str] = None,
         start_row: int = APPEND_START_ROW,
+        exchange_rate: float | None = None,
     ) -> bool:
         target_cc = str(cc_code).strip() if cc_code else None
         if target_cc is None:
@@ -1862,6 +1899,16 @@ class HubBuilder:
                 # This removes behavioral differences between renamed/local
                 # copies of the two FORM variants seen in production.
                 helpers.normalize_form_output_contract(workbook)
+
+                effective_rate = (
+                    helpers.validate_exchange_rate(exchange_rate)
+                    if exchange_rate is not None
+                    else self.exchange_rate
+                )
+                if effective_rate is not None:
+                    helpers.write_exchange_rate_to_workbook(
+                        workbook, effective_rate, sheet_name=hub_sheet_name
+                    )
 
                 worksheet.cell(
                     row=5,

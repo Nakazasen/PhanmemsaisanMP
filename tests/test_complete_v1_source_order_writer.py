@@ -1219,14 +1219,15 @@ def test_complete_v1_writer_drops_generated_source_order_summary_rows_on_rerun(t
 
     result = apply_complete_v1_source_order_to_workbook(path, start_row=30, clear_until_row=199)
 
-    assert result["rows_written"] == 0
-    assert result["preserved_rows_written"] == 1
+    assert result["rows_written"] == 1
+    assert result["preserved_rows_written"] == 0
 
     wb = load_workbook(path)
     try:
         ws = wb[SHEET]
         assert ws.cell(30, 2).value == 5005246282
         assert ws.cell(30, 19).value == "System Cost (Mail,VPN,R3, Mes,PLM,VPS,...)"
+        assert CANONICAL_SOURCE_FILE_ORDER[2] in _note_text(ws.cell(30, 20))
         descriptions = [ws.cell(row, 19).value for row in range(30, 80)]
         assert "System Cost / システム課金" not in descriptions
     finally:
@@ -1336,3 +1337,161 @@ def test_run_e2e_complete_v1_final_source_order_writer_runs_after_reference_fill
     assert "fiscal_periods=complete_v1_periods" in text
     assert text.index("phase=\"pre-reference\"") < text.index("apply_mp_saisan_complete_v1(")
     assert text.index("apply_mp_saisan_complete_v1(") < text.index("phase=\"final\"")
+
+
+def test_complete_v1_writer_groups_recurring_ga_and_system_cost_rows_with_custom_order(tmp_path):
+    path = tmp_path / "out_custom_order.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = SHEET
+    ws.cell(36, 2).value = 9114120009
+    ws.cell(36, 4).value = "在庫金利"
+    for row, account, description in [
+        (44, 5005066281, "Tiền điện"),
+        (46, 5005056281, "Tiền gas"),
+        (48, 5005016372, "Hand wash"),
+        (49, 5005016372, "Toilet paper"),
+        (51, 5005246286, "cleaning fee"),
+        (53, 5004086291, "Bus JP"),
+        (54, 5004086291, "Bus VN"),
+        (56, 5004086291, "社内販売"),
+        (75, 5005246282, "System Cost (Mail,VPN,R3, Mes,PLM,VPS,...)"),
+        (63, 5004086291, "manual event row 63"),
+    ]:
+        ws.cell(row, 2).value = account
+        ws.cell(row, 6).value = row * 1000
+        ws.cell(row, 19).value = description
+    wb.save(path)
+    wb.close()
+
+    custom_output_order = (
+        CANONICAL_SOURCE_FILE_ORDER[3],  # ga first
+        CANONICAL_SOURCE_FILE_ORDER[2],  # it_simulation second
+        CANONICAL_SOURCE_FILE_ORDER[0],  # facility third
+    )
+    result = apply_complete_v1_source_order_to_workbook(
+        path,
+        start_row=38,
+        clear_until_row=120,
+        output_source_file_order=custom_output_order,
+    )
+
+    assert result["rows_written"] == 9
+    assert result["preserved_rows_written"] == 1
+    assert result["source_block_order"] == custom_output_order
+
+    wb = load_workbook(path)
+    try:
+        ws = wb[SHEET]
+        assert [ws.cell(r, 19).value for r in range(38, 45)] == [
+            "Tiền gas",
+            "Hand wash",
+            "Toilet paper",
+            "cleaning fee",
+            "Bus JP",
+            "Bus VN",
+            "社内販売",
+        ]
+        for r in range(38, 45):
+            assert CANONICAL_SOURCE_FILE_ORDER[3] in _note_text(ws.cell(r, 20))
+        assert ws.cell(45, 19).value is None
+        assert ws.cell(46, 19).value == "System Cost (Mail,VPN,R3, Mes,PLM,VPS,...)"
+        assert CANONICAL_SOURCE_FILE_ORDER[2] in _note_text(ws.cell(46, 20))
+        assert ws.cell(47, 19).value is None
+        assert ws.cell(48, 19).value == "Tiền điện"
+        assert ws.cell(49, 19).value is None
+        assert ws.cell(50, 19).value == "manual event row 63"
+    finally:
+        wb.close()
+
+
+def test_complete_v1_writer_respects_dynamic_staged_metadata_on_shifted_rows(tmp_path):
+    from src.engine.complete_v1_source_order_writer import (
+        set_staged_source_group_metadata,
+    )
+
+    path = tmp_path / "out_shifted.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = SHEET
+    ws.cell(36, 2).value = 9114120009
+    ws.cell(44, 2).value = 5005066281
+    ws.cell(44, 6).value = 100
+    ws.cell(44, 19).value = "Tiền điện"
+    ws.cell(47, 2).value = 5005016372
+    ws.cell(47, 6).value = 200
+    ws.cell(47, 19).value = "Hand wash shifted"
+    set_staged_source_group_metadata(ws.cell(47, 20), 3, 48)
+    ws.cell(76, 2).value = 5005246282
+    ws.cell(76, 6).value = 300
+    ws.cell(76, 19).value = "System Cost shifted"
+    set_staged_source_group_metadata(ws.cell(76, 20), 2, 75)
+    wb.save(path)
+    wb.close()
+
+    custom_order = (
+        CANONICAL_SOURCE_FILE_ORDER[2],
+        CANONICAL_SOURCE_FILE_ORDER[3],
+        CANONICAL_SOURCE_FILE_ORDER[0],
+    )
+    result = apply_complete_v1_source_order_to_workbook(
+        path,
+        start_row=38,
+        clear_until_row=100,
+        output_source_file_order=custom_order,
+    )
+
+    assert result["rows_written"] == 3
+    assert result["preserved_rows_written"] == 0
+    wb = load_workbook(path)
+    try:
+        ws = wb[SHEET]
+        assert ws.cell(38, 19).value == "System Cost shifted"
+        assert "staged_source_group=" not in _note_text(ws.cell(38, 20))
+        assert CANONICAL_SOURCE_FILE_ORDER[2] in _note_text(ws.cell(38, 20))
+        assert ws.cell(40, 19).value == "Hand wash shifted"
+        assert CANONICAL_SOURCE_FILE_ORDER[3] in _note_text(ws.cell(40, 20))
+        assert ws.cell(42, 19).value == "Tiền điện"
+    finally:
+        wb.close()
+
+
+def test_complete_v1_writer_rerun_keeps_unmanaged_row_sitting_on_legacy_staging_index(tmp_path):
+    """Final pass after pre-reference must not drop an unmanaged row on row 46 or 75."""
+    path = tmp_path / "out_rerun_preserve.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = SHEET
+    ws.cell(36, 2).value = 9114120009
+    ws.cell(44, 2).value = 5005066281
+    ws.cell(44, 6).value = 100
+    ws.cell(44, 19).value = "Tiền điện"
+    ws.cell(75, 2).value = 5005246282
+    ws.cell(75, 6).value = 200
+    ws.cell(75, 19).value = "System Cost"
+    wb.save(path)
+    wb.close()
+
+    apply_complete_v1_source_order_to_workbook(path, start_row=38, clear_until_row=100)
+
+    # Simulate an unmanaged row landing physically on legacy staging rows 46 and 75.
+    wb = load_workbook(path)
+    ws = wb[SHEET]
+    for row, label in ((46, "manual event on 46"), (75, "manual event on 75")):
+        ws.cell(row, 2).value = 5004086291
+        ws.cell(row, 6).value = 500
+        ws.cell(row, 19).value = label
+    wb.save(path)
+    wb.close()
+
+    result = apply_complete_v1_source_order_to_workbook(path, start_row=38, clear_until_row=100)
+    assert result["rows_written"] == 2
+    assert result["preserved_rows_written"] == 2
+
+    wb = load_workbook(path)
+    try:
+        ws = wb[SHEET]
+        labels = [ws.cell(r, 19).value for r in range(38, 60) if ws.cell(r, 19).value]
+        assert labels == ["Tiền điện", "System Cost", "manual event on 46", "manual event on 75"]
+    finally:
+        wb.close()
