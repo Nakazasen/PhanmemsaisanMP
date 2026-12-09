@@ -1,0 +1,807 @@
+"""Interactive Tkinter matrix editor for per-FY uniform and cup entitlements."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable
+
+from src.engine.uniform_cup_rules import SOURCE_BACKED_UNIFORM_ITEM_SPECS
+from src.services.uniform_policy_store import (
+    UniformPolicyRow,
+    UniformPolicyTable,
+    default_uniform_policy_path,
+    find_previous_uniform_policy,
+    load_uniform_policy_table,
+    read_form_cost_centers,
+    save_uniform_policy_table,
+    shared_uniform_policy_path,
+    sync_policy_with_form,
+    verify_uniform_policy_edit_password,
+)
+from src.utils.excel_helpers import normalize_cc_code
+
+_FIXED_COLUMNS = (
+    ("status", "Trạng thái", 96, "center"),
+    ("cc_code", "Mã CC", 104, "center"),
+    ("name_jp", "Tên phòng ban", 210, "w"),
+    ("seq_no", "STT", 48, "center"),
+)
+_ITEM_SPECS = SOURCE_BACKED_UNIFORM_ITEM_SPECS
+
+
+def _prompt_add_cost_center(parent: tk.Misc, existing_codes: set[str]) -> UniformPolicyRow | None:
+    dialog = tk.Toplevel(parent)
+    dialog.title("Thêm phòng vào bảng đồng phục")
+    dialog.geometry("420x250")
+    dialog.transient(parent)
+    dialog.grab_set()
+    dialog.columnconfigure(1, weight=1)
+
+    fields = (
+        ("cc_code", "Mã CC (*):"),
+        ("name_jp", "Tên phòng ban (*):"),
+        ("seq_no", "STT (No.):"),
+        ("saisan_type", "採算区分:"),
+        ("cost_type", "原価区分:"),
+    )
+    vars_map: dict[str, tk.StringVar] = {}
+    for row_index, (key, label) in enumerate(fields):
+        ttk.Label(dialog, text=label).grid(row=row_index, column=0, sticky="w", padx=12, pady=6)
+        var = tk.StringVar()
+        vars_map[key] = var
+        entry = ttk.Entry(dialog, textvariable=var)
+        entry.grid(row=row_index, column=1, sticky="ew", padx=(0, 12), pady=6)
+        if row_index == 0:
+            entry.focus_set()
+
+    result: list[UniformPolicyRow] = []
+
+    def confirm() -> None:
+        code = normalize_cc_code(vars_map["cc_code"].get())
+        name = vars_map["name_jp"].get().strip()
+        if not code:
+            messagebox.showerror("Thiếu thông tin", "Vui lòng nhập mã CC hợp lệ.", parent=dialog)
+            return
+        if code in existing_codes:
+            messagebox.showerror("Trùng mã phòng", f"Mã phòng {code} đã có trong bảng.", parent=dialog)
+            return
+        if not name:
+            messagebox.showerror("Thiếu thông tin", "Vui lòng nhập tên phòng ban.", parent=dialog)
+            return
+        result.append(
+            UniformPolicyRow(
+                cc_code=code,
+                name_jp=name,
+                seq_no=vars_map["seq_no"].get().strip(),
+                saisan_type=vars_map["saisan_type"].get().strip(),
+                cost_type=vars_map["cost_type"].get().strip(),
+                marks={spec.key: False for spec in _ITEM_SPECS},
+            )
+        )
+        dialog.destroy()
+
+    bar = ttk.Frame(dialog)
+    bar.grid(row=len(fields), column=0, columnspan=2, sticky="e", padx=12, pady=12)
+    ttk.Button(bar, text="Hủy", command=dialog.destroy).pack(side="right")
+    ttk.Button(bar, text="Thêm", command=confirm).pack(side="right", padx=(0, 8))
+    dialog.wait_window()
+    return result[0] if result else None
+
+
+def _prompt_pick_option(parent: tk.Misc, title: str, prompt: str, options: list[str]) -> int | None:
+    dialog = tk.Toplevel(parent)
+    dialog.title(title)
+    dialog.geometry("420x150")
+    dialog.transient(parent)
+    dialog.grab_set()
+    dialog.columnconfigure(0, weight=1)
+
+    ttk.Label(dialog, text=prompt, wraplength=390).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+    selected = tk.StringVar(value=options[0] if options else "")
+    combo = ttk.Combobox(dialog, textvariable=selected, values=options, state="readonly")
+    combo.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
+
+    chosen: list[int] = []
+
+    def confirm() -> None:
+        index = combo.current()
+        if index >= 0:
+            chosen.append(index)
+        dialog.destroy()
+
+    bar = ttk.Frame(dialog)
+    bar.grid(row=2, column=0, sticky="e", padx=12, pady=12)
+    ttk.Button(bar, text="Hủy", command=dialog.destroy).pack(side="right")
+    ttk.Button(bar, text="Áp dụng", command=confirm).pack(side="right", padx=(0, 8))
+    dialog.wait_window()
+    return chosen[0] if chosen else None
+
+
+def _prompt_edit_password(parent: tk.Misc) -> bool:
+    """Prompt for the admin password required before editing or saving uniform policy."""
+    dialog = tk.Toplevel(parent)
+    dialog.title("Xác thực quyền chỉnh sửa")
+    dialog.geometry("420x155")
+    dialog.resizable(False, False)
+    dialog.transient(parent)
+    dialog.grab_set()
+    dialog.columnconfigure(0, weight=1)
+
+    ttk.Label(
+        dialog,
+        text="Nhập mật khẩu quản trị để chỉnh sửa bảng quy định đồng phục:",
+        wraplength=390,
+    ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+    password_var = tk.StringVar()
+    entry = ttk.Entry(dialog, textvariable=password_var, show="*")
+    entry.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
+    entry.focus_set()
+
+    verified = [False]
+
+    def confirm(_event: tk.Event | None = None) -> None:
+        if verify_uniform_policy_edit_password(password_var.get()):
+            verified[0] = True
+            dialog.destroy()
+            return
+        messagebox.showerror("Sai mật khẩu", "Mật khẩu không đúng. Vui lòng thử lại.", parent=dialog)
+        password_var.set("")
+        entry.focus_set()
+
+    def cancel(_event: tk.Event | None = None) -> None:
+        dialog.destroy()
+
+    bar = ttk.Frame(dialog)
+    bar.grid(row=2, column=0, sticky="e", padx=12, pady=12)
+    ttk.Button(bar, text="Hủy", command=cancel).pack(side="right")
+    ttk.Button(bar, text="Mở khóa", command=confirm).pack(side="right", padx=(0, 8))
+    dialog.bind("<Return>", confirm)
+    dialog.bind("<Escape>", cancel)
+    dialog.wait_window()
+    return verified[0]
+
+
+def build_uniform_policy_editor(
+    parent: tk.Misc,
+    *,
+    fiscal_year: int,
+    project_root: str | os.PathLike[str],
+    template_path: str | os.PathLike[str] | None,
+    current_policy_path: str | os.PathLike[str] | None,
+    on_saved: Callable[[str], None],
+    on_deleted: Callable[[str], None] | None = None,
+    shared_policy_path: str | os.PathLike[str] | None = None,
+    on_published_lan: Callable[[str], None] | None = None,
+) -> tk.Toplevel:
+    """Create and populate the per-FY uniform/cup entitlement window (locked read-only until unlocked)."""
+    year = int(fiscal_year)
+    canonical_path = default_uniform_policy_path(project_root, year)
+    lan_target = (
+        str(shared_policy_path).strip()
+        if shared_policy_path is not None
+        else (shared_uniform_policy_path(year, runtime_root=project_root) or "")
+    )
+    active_source = str(current_policy_path).strip() if current_policy_path else ""
+    if not active_source and lan_target:
+        try:
+            if os.path.isfile(lan_target):
+                active_source = lan_target
+        except OSError:
+            pass
+    if not active_source and os.path.isfile(canonical_path):
+        active_source = canonical_path
+
+    form_rows: list[UniformPolicyRow] = []
+    form_error: str | None = None
+    if template_path and os.path.exists(str(template_path)):
+        try:
+            form_rows = read_form_cost_centers(template_path)
+        except Exception as exc:
+            form_error = str(exc)
+    form_cc_set = {row.cc_code for row in form_rows}
+
+    existing_table: UniformPolicyTable | None = None
+    load_error: str | None = None
+    if active_source and os.path.isfile(active_source):
+        try:
+            existing_table = load_uniform_policy_table(active_source)
+        except Exception as exc:
+            load_error = str(exc)
+
+    if form_rows:
+        table, added_list, removed_list = sync_policy_with_form(existing_table, form_rows)
+    elif existing_table is not None:
+        table = existing_table
+        added_list, removed_list = [], []
+    else:
+        table = UniformPolicyTable()
+        added_list, removed_list = [], []
+
+    new_unconfigured: set[str] = set(added_list)
+    outside_form: set[str] = set(removed_list)
+    modified_ccs: set[str] = set()
+    dirty = False
+    unlocked = False
+
+    editor = tk.Toplevel(parent)
+    editor.title(f"Quy định đồng phục & cốc xếp - FY{year}")
+    editor.geometry("1220x700")
+    editor.minsize(900, 520)
+    editor.transient(parent)
+    editor.lift()
+
+    container = ttk.Frame(editor, padding=10)
+    container.pack(fill="both", expand=True)
+    container.columnconfigure(0, weight=1)
+    container.rowconfigure(3, weight=1)
+
+    header_bar = ttk.Frame(container)
+    header_bar.grid(row=0, column=0, sticky="ew")
+    header_bar.columnconfigure(0, weight=1)
+
+    source_display = active_source if active_source else "(chưa có tệp)"
+    lan_display = f"\nLAN dùng chung FY{year}: {lan_target}" if lan_target else ""
+    path_var = tk.StringVar(
+        value=f"Nguồn đang nạp FY{year}: {source_display}{lan_display}"
+    )
+    ttk.Label(header_bar, textvariable=path_var, font=("Segoe UI", 9, "bold")).grid(
+        row=0, column=0, sticky="w"
+    )
+    lock_frame = ttk.Frame(header_bar)
+    lock_frame.grid(row=0, column=1, sticky="ne", padx=(12, 0))
+    lock_status_lbl = ttk.Label(
+        lock_frame,
+        text="[Chỉ xem - Đã khóa]",
+        foreground="#9A3412",
+        font=("Segoe UI", 9, "bold"),
+    )
+    lock_status_lbl.pack(side="left", padx=(0, 6))
+
+    def _ensure_unlocked() -> bool:
+        nonlocal unlocked
+        if unlocked:
+            return True
+        if not _prompt_edit_password(editor):
+            return False
+        unlocked = True
+        lock_status_lbl.configure(text="[Đã mở khóa chỉnh sửa]", foreground="#0F5132")
+        unlock_btn.configure(text="Đã mở khóa", state="disabled")
+        return True
+
+    unlock_btn = ttk.Button(lock_frame, text="Mở khóa sửa...", command=_ensure_unlocked)
+    unlock_btn.pack(side="left")
+
+    summary_var = tk.StringVar()
+    ttk.Label(container, textvariable=summary_var, foreground="#334155").grid(
+        row=1, column=0, sticky="w", pady=(2, 6)
+    )
+
+    toolbar = ttk.Frame(container)
+    toolbar.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+
+    filter_frame = ttk.Frame(toolbar)
+    filter_frame.pack(side="right")
+    ttk.Label(filter_frame, text="Tìm CC/tên:").pack(side="left", padx=(0, 4))
+    search_var = tk.StringVar()
+    search_entry = ttk.Entry(filter_frame, textvariable=search_var, width=22)
+    search_entry.pack(side="left")
+
+    tree_frame = ttk.Frame(container)
+    tree_frame.grid(row=3, column=0, sticky="nsew")
+    tree_frame.columnconfigure(0, weight=1)
+    tree_frame.rowconfigure(0, weight=1)
+
+    column_ids = [col[0] for col in _FIXED_COLUMNS] + [spec.key for spec in _ITEM_SPECS]
+    tree = ttk.Treeview(tree_frame, columns=column_ids, show="headings", selectmode="extended")
+    for col_id, heading, width, anchor in _FIXED_COLUMNS:
+        tree.heading(col_id, text=heading)
+        tree.column(col_id, width=width, minwidth=44, anchor=anchor, stretch=(col_id == "name_jp"))
+    for spec in _ITEM_SPECS:
+        tree.heading(spec.key, text=spec.header)
+        tree.column(spec.key, width=82, minwidth=64, anchor="center", stretch=False)
+
+    y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+    x_scroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=tree.xview)
+    tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+    tree.grid(row=0, column=0, sticky="nsew")
+    y_scroll.grid(row=0, column=1, sticky="ns")
+    x_scroll.grid(row=1, column=0, sticky="ew")
+
+    tree.tag_configure("new_from_form", background="#FFF4CC")
+    tree.tag_configure("outside_form", background="#ECEFF1", foreground="#546E7A")
+    tree.tag_configure("modified", background="#E8F5E9")
+
+    def _row_by_cc(cc_code: str) -> UniformPolicyRow | None:
+        for item in table.rows:
+            if item.cc_code == cc_code:
+                return item
+        return None
+
+    def _status_label(cc_code: str) -> str:
+        if cc_code in new_unconfigured:
+            return "Mới từ FORM"
+        if cc_code in outside_form:
+            return "Ngoài FORM"
+        if cc_code in modified_ccs:
+            return "Đã sửa"
+        return "Đã lưu"
+
+    def _row_values(row: UniformPolicyRow) -> tuple[str, ...]:
+        return (
+            _status_label(row.cc_code),
+            row.cc_code,
+            row.name_jp,
+            row.seq_no,
+            *("〇" if row.marks.get(spec.key, False) else "" for spec in _ITEM_SPECS),
+        )
+
+    def _row_tags(cc_code: str) -> tuple[str, ...]:
+        if cc_code in new_unconfigured:
+            return ("new_from_form",)
+        if cc_code in outside_form:
+            return ("outside_form",)
+        if cc_code in modified_ccs:
+            return ("modified",)
+        return ()
+
+    def _update_summary() -> None:
+        total = len(table.rows)
+        new_count = sum(1 for row in table.rows if row.cc_code in new_unconfigured)
+        out_count = sum(1 for row in table.rows if row.cc_code in outside_form)
+        saved_count = total - new_count
+        extra_note = f" • Giữ nguyên {len(table.extra_columns)} cột phụ ngoài 18 mục chuẩn" if table.extra_columns else ""
+        source_note = (
+            " • Chưa có file FY này (hãy bấm 'Kế thừa năm trước' để kéo dấu 〇 cũ)."
+            if existing_table is None and not dirty
+            else ""
+        )
+        summary_var.set(
+            f"Tổng: {total} phòng • Đã cấu hình: {saved_count} • Mới từ FORM: {new_count} • Ngoài FORM: {out_count}"
+            f"{extra_note}{source_note}"
+        )
+
+    def _refresh_tree() -> None:
+        selected = set(tree.selection())
+        query = search_var.get().strip().casefold()
+        tree.delete(*tree.get_children())
+        ordered = sorted(
+            table.rows,
+            key=lambda row: (0 if row.cc_code in new_unconfigured else 1, row.cc_code),
+        )
+        for row in ordered:
+            if query and query not in row.cc_code.casefold() and query not in row.name_jp.casefold():
+                continue
+            tree.insert("", "end", iid=row.cc_code, values=_row_values(row), tags=_row_tags(row.cc_code))
+        restored = [iid for iid in selected if tree.exists(iid)]
+        if restored:
+            tree.selection_set(restored)
+        _update_summary()
+
+    def _apply_policy_source(source_table: UniformPolicyTable, label: str) -> None:
+        nonlocal table, new_unconfigured, outside_form, modified_ccs, dirty
+        if form_rows:
+            merged, added_ccs, removed_ccs = sync_policy_with_form(source_table, form_rows)
+            table = merged
+            new_unconfigured = set(added_ccs)
+            outside_form = set(removed_ccs)
+        else:
+            table = source_table
+            new_unconfigured = set()
+            outside_form = set()
+        modified_ccs = {row.cc_code for row in table.rows if row.cc_code not in new_unconfigured}
+        dirty = True
+        _refresh_tree()
+        messagebox.showinfo(
+            "Đã nạp dữ liệu",
+            f"Đã nạp dấu 〇 từ {label}.\n"
+            f"- Phòng khớp/đã có dấu: {len(table.rows) - len(new_unconfigured)}\n"
+            f"- Phòng mới từ FORM cần rà soát: {len(new_unconfigured)}\n"
+            f"- Phòng không còn trong FORM: {len(outside_form)}\n\n"
+            "Hãy rà soát rồi bấm Lưu để ghi vào tệp của FY này.",
+            parent=editor,
+        )
+
+    def inherit_previous() -> None:
+        found = find_previous_uniform_policy(project_root, year)
+        if not found:
+            messagebox.showwarning(
+                "Không tìm thấy năm trước",
+                f"Không tìm thấy bảng đồng phục hợp lệ nào trước FY{year}. "
+                "Bạn có thể dùng 'Nạp từ Excel...' hoặc tick trực tiếp trên bảng.",
+                parent=editor,
+            )
+            return
+        prev_fy, prev_path = found
+        try:
+            source_table = load_uniform_policy_table(prev_path)
+        except Exception as exc:
+            messagebox.showerror("Lỗi đọc tệp", f"Không đọc được bảng FY{prev_fy}: {exc}", parent=editor)
+            return
+        _apply_policy_source(source_table, f"FY{prev_fy} ({os.path.basename(prev_path)})")
+
+    def import_from_excel() -> None:
+        chosen = filedialog.askopenfilename(
+            parent=editor,
+            title="Chọn file Excel chứa sheet 原価センタ (18 cột đồng phục)",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not chosen:
+            return
+        try:
+            source_table = load_uniform_policy_table(chosen)
+        except Exception as exc:
+            messagebox.showerror("Lỗi đọc tệp", str(exc), parent=editor)
+            return
+        _apply_policy_source(source_table, os.path.basename(chosen))
+
+    def sync_from_form() -> None:
+        nonlocal form_rows, form_cc_set, table, new_unconfigured, outside_form, dirty
+        if not template_path or not os.path.exists(str(template_path)):
+            messagebox.showerror("Thiếu FORM", "Chưa chọn tệp hoặc thư mục mẫu FORM hợp lệ.", parent=editor)
+            return
+        try:
+            form_rows = read_form_cost_centers(template_path)
+        except Exception as exc:
+            messagebox.showerror("Lỗi đọc FORM", str(exc), parent=editor)
+            return
+        form_cc_set = {row.cc_code for row in form_rows}
+        configured_only = UniformPolicyTable(
+            rows=[row for row in table.rows if row.cc_code not in new_unconfigured],
+            extra_columns=list(table.extra_columns),
+            source_path=table.source_path,
+        )
+        table, added_ccs, removed_ccs = sync_policy_with_form(configured_only, form_rows)
+        new_unconfigured = set(added_ccs)
+        outside_form = set(removed_ccs)
+        dirty = True
+        _refresh_tree()
+
+    def add_room() -> None:
+        nonlocal dirty
+        existing_codes = {row.cc_code for row in table.rows}
+        created = _prompt_add_cost_center(editor, existing_codes)
+        if created is None:
+            return
+        created.extra_values = {col: "" for col in table.extra_columns}
+        table.rows.append(created)
+        if form_cc_set and created.cc_code not in form_cc_set:
+            outside_form.add(created.cc_code)
+        modified_ccs.add(created.cc_code)
+        dirty = True
+        _refresh_tree()
+        if tree.exists(created.cc_code):
+            tree.selection_set(created.cc_code)
+            tree.see(created.cc_code)
+
+    def delete_selected_rooms() -> None:
+        nonlocal dirty
+        selected = list(tree.selection())
+        if not selected:
+            messagebox.showinfo("Chưa chọn phòng", "Hãy chọn ít nhất một dòng phòng để xóa.", parent=editor)
+            return
+        if not messagebox.askyesno(
+            "Xác nhận xóa phòng",
+            f"Xóa {len(selected)} phòng đã chọn khỏi bảng FY{year}?\n"
+            "(Nếu phòng vẫn có trong FORM, khi chạy phần mềm sẽ cảnh báo và bỏ qua riêng phần đồng phục của phòng đó.)",
+            parent=editor,
+        ):
+            return
+        drop = set(selected)
+        table.rows = [row for row in table.rows if row.cc_code not in drop]
+        new_unconfigured.difference_update(drop)
+        outside_form.difference_update(drop)
+        modified_ccs.difference_update(drop)
+        dirty = True
+        _refresh_tree()
+
+    def remove_outside_form_rooms() -> None:
+        nonlocal dirty
+        if not outside_form:
+            messagebox.showinfo("Không có phòng dư", "Không có phòng nào nằm ngoài FORM hiện tại.", parent=editor)
+            return
+        count = len(outside_form)
+        table.rows = [row for row in table.rows if row.cc_code not in outside_form]
+        modified_ccs.difference_update(outside_form)
+        outside_form.clear()
+        dirty = True
+        _refresh_tree()
+        messagebox.showinfo("Đã gỡ", f"Đã gỡ {count} phòng không còn trong FORM.", parent=editor)
+
+    def copy_marks_from_room() -> None:
+        nonlocal dirty
+        selected = list(tree.selection())
+        if not selected:
+            messagebox.showinfo("Chưa chọn phòng đích", "Hãy chọn phòng muốn dán dấu 〇 trước.", parent=editor)
+            return
+        source_options = [f"{row.cc_code} - {row.name_jp}" for row in table.rows]
+        if not source_options:
+            return
+        chosen_idx = _prompt_pick_option(
+            editor,
+            "Sao chép dấu 〇 từ phòng khác",
+            f"Chọn phòng nguồn để sao chép 18 mục đồng phục sang {len(selected)} phòng đã chọn:",
+            source_options,
+        )
+        if chosen_idx is None:
+            return
+        template_row = table.rows[chosen_idx]
+        for cc_code in selected:
+            target_row = _row_by_cc(cc_code)
+            if target_row is None:
+                continue
+            target_row.marks = dict(template_row.marks)
+            new_unconfigured.discard(cc_code)
+            modified_ccs.add(cc_code)
+        dirty = True
+        _refresh_tree()
+
+    def clear_entire_column() -> None:
+        nonlocal dirty
+        labels = [spec.header for spec in _ITEM_SPECS]
+        chosen_idx = _prompt_pick_option(
+            editor,
+            "Bỏ tick 〇 cả cột",
+            "Chọn mục đồng phục muốn tắt (bỏ toàn bộ dấu 〇 trong FY này):",
+            labels,
+        )
+        if chosen_idx is None:
+            return
+        spec = _ITEM_SPECS[chosen_idx]
+        if not messagebox.askyesno(
+            "Xác nhận bỏ tick cả cột",
+            f"Bỏ dấu 〇 ở cột '{spec.header}' cho toàn bộ {len(table.rows)} phòng của FY{year}?",
+            parent=editor,
+        ):
+            return
+        for row in table.rows:
+            if row.marks.get(spec.key):
+                row.marks[spec.key] = False
+                modified_ccs.add(row.cc_code)
+        dirty = True
+        _refresh_tree()
+
+    def _on_tree_click(event: tk.Event) -> None:
+        nonlocal dirty
+        region = tree.identify("region", event.x, event.y)
+        if region != "cell":
+            return
+        row_id = tree.identify_row(event.y)
+        col_ref = tree.identify_column(event.x)
+        if not row_id or not col_ref.startswith("#"):
+            return
+        col_index = int(col_ref[1:]) - 1
+        if col_index < len(_FIXED_COLUMNS) or col_index >= len(column_ids):
+            return
+        if not _ensure_unlocked():
+            return
+        item_key = column_ids[col_index]
+        row = _row_by_cc(row_id)
+        if row is None:
+            return
+        row.marks[item_key] = not bool(row.marks.get(item_key, False))
+        new_unconfigured.discard(row_id)
+        modified_ccs.add(row_id)
+        dirty = True
+        tree.item(row_id, values=_row_values(row), tags=_row_tags(row_id))
+        _update_summary()
+
+    def _guarded(action: Callable[[], None]) -> Callable[[], None]:
+        def wrapped() -> None:
+            if _ensure_unlocked():
+                action()
+        return wrapped
+
+    for text, command in (
+        ("Kế thừa năm trước", inherit_previous),
+        ("Nạp từ Excel...", import_from_excel),
+        ("Đồng bộ FORM", sync_from_form),
+        ("Thêm phòng", add_room),
+        ("Sao chép dấu 〇...", copy_marks_from_room),
+        ("Xóa phòng", delete_selected_rooms),
+        ("Gỡ ngoài FORM", remove_outside_form_rooms),
+        ("Bỏ tick cả cột...", clear_entire_column),
+    ):
+        ttk.Button(toolbar, text=text, command=_guarded(command)).pack(side="left", padx=(0, 6))
+
+    hint_text = (
+        f"Mặc định bảng mở ở chế độ chỉ xem; nhập mật khẩu quản trị khi bấm sửa/lưu. "
+        f"Bấm vào ô trong 18 cột đồng phục để bật/tắt 〇. Dùng 'Xuất lên LAN' để toàn bộ máy cùng tự động nhận bản FY{year} "
+        f"(ưu tiên LAN trước bản cục bộ {canonical_path}). Để ngừng áp dụng 1 mục hiện có, dùng 'Bỏ tick cả cột...'."
+    )
+    ttk.Label(container, text=hint_text, wraplength=1180, foreground="#475569", font=("Segoe UI", 8)).grid(
+        row=4, column=0, sticky="w", pady=(6, 8)
+    )
+
+    bottom = ttk.Frame(container)
+    bottom.grid(row=5, column=0, sticky="ew")
+
+    def open_in_excel() -> None:
+        target_to_open = ""
+        for candidate in (active_source, lan_target, canonical_path):
+            if not candidate:
+                continue
+            try:
+                if os.path.isfile(candidate):
+                    target_to_open = candidate
+                    break
+            except OSError:
+                continue
+        if not target_to_open:
+            messagebox.showinfo("Chưa có tệp", "Hãy bấm Lưu cục bộ hoặc Xuất lên LAN trước khi mở bằng Excel.", parent=editor)
+            return
+        try:
+            os.startfile(target_to_open)  # type: ignore[attr-defined]
+        except Exception as exc:
+            messagebox.showerror("Không mở được tệp", str(exc), parent=editor)
+
+    def delete_year_policy() -> None:
+        nonlocal existing_table, dirty, modified_ccs
+        if not _ensure_unlocked():
+            return
+        if not os.path.isfile(canonical_path):
+            messagebox.showinfo("Chưa có tệp", f"Chưa có tệp cấu hình cục bộ cho FY{year}.", parent=editor)
+            return
+        if not messagebox.askyesno(
+            "Xóa bản cấu hình cục bộ",
+            f"Xóa tệp cấu hình đồng phục cục bộ của FY{year}?\n{canonical_path}\n\n"
+            "Bản dùng chung trên LAN và các năm tài chính khác không bị ảnh hưởng.",
+            parent=editor,
+        ):
+            return
+        try:
+            os.remove(canonical_path)
+        except OSError as exc:
+            messagebox.showerror("Không xóa được tệp", str(exc), parent=editor)
+            return
+        existing_table = None
+        modified_ccs.clear()
+        dirty = False
+        if on_deleted is not None:
+            on_deleted(canonical_path)
+        if form_rows:
+            sync_from_form()
+            dirty = False
+            _update_summary()
+        else:
+            table.rows.clear()
+            _refresh_tree()
+
+    def _prepare_payload_for_save(target_path: str) -> UniformPolicyTable | None:
+        rows_to_save = list(table.rows)
+        untouched_new = [row for row in table.rows if row.cc_code in new_unconfigured and not row.has_any_mark()]
+        if untouched_new:
+            preview = ", ".join(row.cc_code for row in untouched_new[:8])
+            if len(untouched_new) > 8:
+                preview += f" (+{len(untouched_new) - 8})"
+            choice = messagebox.askyesnocancel(
+                "Phòng mới chưa tick mục 〇",
+                f"Có {len(untouched_new)} phòng mới từ FORM chưa tick mục nào: {preview}.\n\n"
+                "- Chọn Có: lưu các phòng này là 'không hưởng đồng phục/cốc xếp'.\n"
+                "- Chọn Không: chỉ lưu các phòng đã cấu hình (khi chạy sẽ cảnh báo và bỏ qua riêng các phòng mới này).\n"
+                "- Chọn Hủy: quay lại bảng để tick bổ sung.",
+                parent=editor,
+            )
+            if choice is None:
+                return None
+            if choice is False:
+                skip_codes = {row.cc_code for row in untouched_new}
+                rows_to_save = [row for row in table.rows if row.cc_code not in skip_codes]
+
+        if not rows_to_save:
+            messagebox.showwarning(
+                "Chưa có phòng để lưu",
+                "Cần có ít nhất 1 phòng đã cấu hình (hãy bấm 'Kế thừa năm trước' hoặc tick trực tiếp trên bảng).",
+                parent=editor,
+            )
+            return None
+
+        return UniformPolicyTable(
+            rows=rows_to_save,
+            extra_columns=list(table.extra_columns),
+            source_path=target_path,
+        )
+
+    def save_local_and_close() -> None:
+        nonlocal dirty
+        if not _ensure_unlocked():
+            return
+        payload = _prepare_payload_for_save(canonical_path)
+        if payload is None:
+            return
+        try:
+            saved_path = save_uniform_policy_table(canonical_path, payload)
+        except Exception as exc:
+            messagebox.showerror("Lỗi lưu bảng đồng phục", str(exc), parent=editor)
+            return
+        dirty = False
+        on_saved(saved_path)
+        share_hint = "\n\nLưu ý: tệp này chỉ lưu cục bộ trên máy này. Bấm 'Xuất lên LAN' để chia sẻ cho mọi người." if lan_target else ""
+        messagebox.showinfo(
+            "Đã lưu bản cục bộ",
+            f"Đã lưu {len(payload.rows)} phòng cho FY{year} tại:\n{saved_path}{share_hint}",
+            parent=editor,
+        )
+        editor.destroy()
+
+    def publish_to_lan_and_close() -> None:
+        nonlocal dirty
+        if not lan_target:
+            messagebox.showwarning("Chưa cấu hình LAN", "Chưa xác định được thư mục shared_policy trên LAN.", parent=editor)
+            return
+        if not _ensure_unlocked():
+            return
+        payload = _prepare_payload_for_save(lan_target)
+        if payload is None:
+            return
+        if not messagebox.askyesno(
+            "Xuất quy định đồng phục lên LAN",
+            f"Xuất {len(payload.rows)} phòng của FY{year} lên thư mục LAN dùng chung?\n{lan_target}\n\n"
+            "Toàn bộ máy sử dụng chương trình (khi không trỏ file riêng) sẽ tự động ưu tiên dùng bản này.",
+            parent=editor,
+        ):
+            return
+        try:
+            published_path = save_uniform_policy_table(lan_target, payload)
+        except PermissionError as exc:
+            messagebox.showerror(
+                "Không ghi được lên LAN",
+                f"Bị từ chối ghi tệp trên LAN:\n{lan_target}\n\n"
+                f"Hãy kiểm tra xem có máy nào đang mở tệp này bằng Microsoft Excel hoặc thiếu quyền ghi thư mục.\nChi tiết: {exc}",
+                parent=editor,
+            )
+            return
+        except Exception as exc:
+            messagebox.showerror("Lỗi xuất bảng đồng phục lên LAN", str(exc), parent=editor)
+            return
+        dirty = False
+        if on_published_lan is not None:
+            on_published_lan(published_path)
+        else:
+            on_saved(published_path)
+        messagebox.showinfo(
+            "Đã xuất lên LAN dùng chung",
+            f"Đã xuất {len(payload.rows)} phòng cho FY{year} tới:\n{published_path}",
+            parent=editor,
+        )
+        editor.destroy()
+
+    ttk.Button(bottom, text="Mở bằng Excel", command=open_in_excel).pack(side="left", padx=(0, 6))
+    ttk.Button(bottom, text=f"Xóa bản cục bộ FY{year}", command=delete_year_policy).pack(side="left")
+    ttk.Button(bottom, text="Hủy", command=editor.destroy).pack(side="right")
+    publish_btn = ttk.Button(
+        bottom,
+        text="Xuất lên LAN",
+        style="Primary.TButton" if lan_target else "TButton",
+        command=publish_to_lan_and_close,
+    )
+    if not lan_target:
+        publish_btn.configure(state="disabled")
+    publish_btn.pack(side="right", padx=(0, 8))
+    ttk.Button(
+        bottom,
+        text="Lưu cục bộ",
+        style="TButton" if lan_target else "Primary.TButton",
+        command=save_local_and_close,
+    ).pack(side="right", padx=(0, 8))
+
+    tree.bind("<Button-1>", _on_tree_click)
+    search_var.trace_add("write", lambda *_args: _refresh_tree())
+    _refresh_tree()
+
+    if load_error:
+        messagebox.showwarning(
+            "Cảnh báo tệp hiện tại",
+            f"Không nạp được tệp đồng phục hiện tại ({os.path.basename(active_source)}):\n{load_error}",
+            parent=editor,
+        )
+    elif form_error and not table.rows:
+        messagebox.showwarning(
+            "Không đọc được FORM",
+            f"Chưa nạp được danh sách phòng từ FORM:\n{form_error}",
+            parent=editor,
+        )
+
+    return editor

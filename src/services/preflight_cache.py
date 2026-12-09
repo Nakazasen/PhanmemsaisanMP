@@ -123,6 +123,11 @@ def preflight_fingerprint_payload(
         "project_root": _normalized_path(context.project_root),
         "operational_database_path": _normalized_path(context.operational_database_path),
         "paths": [_file_stat(Path(path)) for path in direct_paths if path],
+        "template_snapshot": (
+            _directory_snapshot(context.template_path)
+            if context.template_path and Path(context.template_path).is_dir()
+            else []
+        ),
         "source_snapshot": _annual_source_snapshot(context.source_dir),
         "headcount_snapshot": _directory_snapshot(context.headcount_source_dir),
     }

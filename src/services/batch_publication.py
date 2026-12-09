@@ -12,6 +12,8 @@ import shutil
 from uuid import uuid4
 
 from src.services.run_history import _remove_tree_with_retry, _rename_with_retry
+from src.utils.excel_helpers import normalize_cc_code
+from src.utils.template_resolver import map_output_workbooks_by_cc
 
 
 class BatchPublicationError(RuntimeError):
@@ -32,13 +34,21 @@ def publish_selected_cc_batch(
     source = Path(staged_output_dir)
     if not source.is_dir():
         raise BatchPublicationError(f"Không có thư mục staging batch: {source}")
-    expected = {f"MP_CC_{str(cc).strip()}.xlsx" for cc in selected_cost_centers if str(cc).strip()}
+    expected = {
+        normalize_cc_code(cc) or str(cc).strip()
+        for cc in selected_cost_centers
+        if str(cc).strip()
+    }
     if not expected:
         raise BatchPublicationError("Batch công bố cần ít nhất một cost center.")
-    staged = {path.name for path in source.glob("MP_CC_*.xlsx")}
+    try:
+        staged_by_cc = map_output_workbooks_by_cc(source, strict=True)
+    except ValueError as exc:
+        raise BatchPublicationError(str(exc)) from exc
+    staged = set(staged_by_cc)
     if staged != expected:
         missing = sorted(expected - staged)
-        unexpected = sorted(staged - expected)
+        unexpected = sorted(staged_by_cc[cc].name for cc in (staged - expected))
         details = []
         if missing:
             details.append("thiếu: " + ", ".join(missing))
@@ -58,8 +68,16 @@ def publish_selected_cc_batch(
             shutil.copytree(destination, prepared, ignore=shutil.ignore_patterns("BAO_CAO_KIEM_TRA"))
         else:
             prepared.mkdir()
-        for name in expected:
-            shutil.copy2(source / name, prepared / name)
+        existing_by_cc: dict[str, Path] = {}
+        try:
+            existing_by_cc = map_output_workbooks_by_cc(prepared)
+        except ValueError:
+            existing_by_cc = {}
+        for cc_code, staged_file in staged_by_cc.items():
+            prior_file = existing_by_cc.get(cc_code)
+            if prior_file is not None and prior_file.name != staged_file.name and prior_file.is_file():
+                prior_file.unlink()
+            shutil.copy2(staged_file, prepared / staged_file.name)
         staged_reports = source / "BAO_CAO_KIEM_TRA"
         if staged_reports.is_dir():
             shutil.copytree(staged_reports, prepared / "BAO_CAO_KIEM_TRA")

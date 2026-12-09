@@ -56,7 +56,8 @@ def test_new_fy_defaults_use_only_its_own_directories(tmp_path):
     assert defaults["output_dir"] == str(tmp_path / "OUTPUT_FY2028")
 
 
-def test_preflight_fy2028_never_falls_back_to_fy2027_sources(tmp_path):
+def test_preflight_fy2028_never_falls_back_to_fy2027_sources(monkeypatch, tmp_path):
+    monkeypatch.setenv("MP_MANAGER_SHARED_POLICY_DIR", "")
     legacy_dir = tmp_path / "raw"
     legacy_dir.mkdir(parents=True)
     (legacy_dir / "only_FY2027.xlsx").write_bytes(b"not an FY2028 policy")
@@ -467,7 +468,8 @@ def test_uniform_discovery_follows_moved_project_root(tmp_path):
     assert context.uniform_policy_path == os.path.abspath(moved / "raw" / "canonical.xlsx")
 
 
-def test_future_fy_uniform_discovery_is_annual_and_rejects_ambiguity(tmp_path):
+def test_future_fy_uniform_discovery_is_annual_and_rejects_ambiguity(monkeypatch, tmp_path):
+    monkeypatch.setenv("MP_MANAGER_SHARED_POLICY_DIR", "")
     legacy = tmp_path / "raw" / "legacy_FY2027.xlsx"
     annual_a = tmp_path / "raw" / "FY2028" / "policy_a_FY2028.xlsx"
     annual_b = tmp_path / "raw" / "FY2028" / "policy_b_FY2028.xlsx"
@@ -1526,7 +1528,7 @@ def test_gui_save_db_picker_edge_cases_signature_and_tkinter_baseline_flow(monke
     # Labels, reason trimming, and trailing-slash filename rendering.
     assert _preflight_category_label("source_dir") == "Thư mục nguồn chi phí"
     assert _preflight_category_label("source_inventory") == "Kiểm kê tệp nguồn"
-    assert _preflight_category_label("form_uniform_master") == "Danh mục đồng phục trên FORM"
+    assert _preflight_category_label("form_uniform_master") == "Bảng quyền lợi đồng phục & cốc xếp"
     assert _clean_preflight_reason("Kho sai . ") == "Kho sai"
     trailing_issue = SourceIssue(
         "source_dir",

@@ -87,6 +87,8 @@ def load_uniform_entitlements(
     conn: sqlite3.Connection,
     requirements_path: str | None = None,
     fiscal_year: int = 2027,
+    *,
+    allow_unmatched_cost_centers: bool = False,
 ) -> int:
     """Load all F:W entitlement decisions with cell-level provenance."""
     path = resolve_uniform_requirements_path(requirements_path, fiscal_year=fiscal_year)
@@ -152,10 +154,26 @@ def load_uniform_entitlements(
         missing_cc = sorted(known_cc - source_cc)
         unknown_cc = sorted(source_cc - known_cc)
         if missing_cc or unknown_cc:
-            raise ValueError(
-                "Danh sách mã phòng của nguồn đồng phục không khớp danh mục hiện hành. "
-                f"Thiếu={missing_cc}; không nhận diện={unknown_cc}"
-            )
+            if not allow_unmatched_cost_centers:
+                raise ValueError(
+                    "Danh sách mã phòng của nguồn đồng phục không khớp danh mục hiện hành. "
+                    f"Thiếu={missing_cc}; không nhận diện={unknown_cc}"
+                )
+            rows = [row for row in rows if row[0] in known_cc]
+            if not rows:
+                raise ValueError(
+                    "Bảng quy định đồng phục không khớp mã phòng nào với danh mục FORM hiện hành."
+                )
+            if missing_cc:
+                print(
+                    f"Cảnh báo đồng phục: bỏ qua {len(missing_cc)} phòng chưa cấu hình: "
+                    + ", ".join(missing_cc)
+                )
+            if unknown_cc:
+                print(
+                    f"Thông tin đồng phục: bỏ qua {len(unknown_cc)} phòng không còn trong FORM: "
+                    + ", ".join(unknown_cc)
+                )
 
         cursor = conn.cursor()
         cursor.execute("DELETE FROM map_cost_center_uniform_items")
@@ -314,8 +332,11 @@ def _apply_approved_unit_price_override(item_name: str, unit_price: float, fisca
 
 
 def load_cost_centers(conn: sqlite3.Connection, form_path: str = None) -> int:
-    """Load cost centers from FORM.xlsx 原価センタ sheet."""
-    path = form_path or FORM_PATH
+    """Load cost centers from FORM.xlsx (or a folder of per-CC workbooks) 原価センタ sheet."""
+    from src.utils.template_resolver import resolve_master_template_file
+
+    raw_path = form_path or FORM_PATH
+    path = resolve_master_template_file(raw_path) if os.path.isdir(raw_path) else raw_path
     if not os.path.exists(path):
         print(f"Không tìm thấy FORM.xlsx tại {path}")
         return 0
@@ -373,8 +394,11 @@ def load_cost_centers(conn: sqlite3.Connection, form_path: str = None) -> int:
 
 
 def load_accounts(conn: sqlite3.Connection, form_path: str = None) -> int:
-    """Load accounts from FORM.xlsx 勘定科目 sheet."""
-    path = form_path or FORM_PATH
+    """Load accounts from FORM.xlsx (or a folder of per-CC workbooks) 勘定科目 sheet."""
+    from src.utils.template_resolver import resolve_master_template_file
+
+    raw_path = form_path or FORM_PATH
+    path = resolve_master_template_file(raw_path) if os.path.isdir(raw_path) else raw_path
     if not os.path.exists(path):
         return 0
 
@@ -708,11 +732,14 @@ def load_all(db_path: str = None, template_path: str = None,
              uniform_eligibility_path: str | None = None,
              include_allocation_rules: bool = True,
              include_uniform_entitlements: bool = True,
+             allow_unmatched_uniform_ccs: bool = False,
              content_rules: list[dict] | None = None) -> dict:
     """Load shared master data and only the explicitly enabled optional sources."""
+    from src.utils.template_resolver import resolve_master_template_file
+
     # Future FY must name its own FORM; no implicit FY2027 fallback is allowed.
     if template_path:
-        t_path = template_path
+        t_path = resolve_master_template_file(template_path) if os.path.isdir(template_path) else template_path
     elif int(fiscal_year) == 2027:
         t_path = FORM_PATH
     else:
@@ -770,6 +797,7 @@ def load_all(db_path: str = None, template_path: str = None,
             conn,
             uniform_eligibility_path,
             fiscal_year=fiscal_year,
+            allow_unmatched_cost_centers=allow_unmatched_uniform_ccs,
         )
         if include_uniform_entitlements else 0
     )

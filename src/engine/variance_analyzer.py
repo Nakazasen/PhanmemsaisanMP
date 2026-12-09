@@ -554,19 +554,35 @@ def scan_directories_and_pair_files(base_dir: str, curr_dir: str) -> Tuple[List[
     base_files = glob.glob(os.path.join(base_dir, "*.xlsx"))
     curr_files = glob.glob(os.path.join(curr_dir, "*.xlsx"))
 
-    # Extract CC code using regex (assumes 4 or 10 digits explicitly named CC code)
-    def extract_cc(filename: str) -> str:
-        # Match exactly 10 digits or 4 digits, ignoring surrounding non-digits (like _)
-        match = re.search(r'(?<!\d)(\d{10}|\d{4})(?!\d)', filename)
+    from src.utils.template_resolver import read_workbook_cc_code
+
+    def extract_cc(filepath: str) -> str:
+        resolved = read_workbook_cc_code(filepath, fallback_filename=True)
+        if resolved:
+            return resolved
+        filename = os.path.basename(filepath)
+        stripped_fy = re.sub(r"(?i)(?<![A-Za-z])(?:MP)?FY\s*20\d{2}(?!\d)", "", filename)
+        match = re.search(r'(?<!\d)(\d{10}|\d{4})(?!\d)', stripped_fy)
         if match:
             return match.group(1)
         return filename.split(".")[0]
 
-    base_dict = {extract_cc(os.path.basename(f)): f for f in base_files}
-    curr_dict = {extract_cc(os.path.basename(f)): f for f in curr_files}
+    def index_files(paths: List[str]) -> Tuple[Dict[str, str], List[str]]:
+        indexed: Dict[str, str] = {}
+        duplicates: List[str] = []
+        for file_path in sorted(paths):
+            cc = extract_cc(file_path)
+            if cc in indexed:
+                duplicates.append(os.path.basename(file_path))
+                continue
+            indexed[cc] = file_path
+        return indexed, duplicates
+
+    base_dict, base_dups = index_files(base_files)
+    curr_dict, curr_dups = index_files(curr_files)
 
     pairs = []
-    unmatched = []
+    unmatched = [*base_dups, *curr_dups]
     for cc, b_path in base_dict.items():
         if cc in curr_dict:
             pairs.append((cc, b_path, curr_dict[cc]))

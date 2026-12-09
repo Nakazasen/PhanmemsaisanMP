@@ -234,6 +234,7 @@ def _parse_component_sheet(
         header_row,
         (
             ("課金金額", "usd"),
+            ("按分課金額", "usd"),
             ("amount", "usd"),
         ),
     )
@@ -242,6 +243,7 @@ def _parse_component_sheet(
         header_row,
         (
             ("課金金額", "vnd"),
+            ("按分課金額", "vnd"),
             ("amount", "vnd"),
         ),
     )
@@ -413,6 +415,7 @@ def parse_it_simulation(
         manifest_files,
         fy_int,
         require_complete=False,
+        allow_single_full_fy=len(manifest_files) == 1,
     )
     files_to_parse = [
         (assignment.path, list(assignment.periods))

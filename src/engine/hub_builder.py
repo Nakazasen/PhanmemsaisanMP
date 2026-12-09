@@ -1200,7 +1200,7 @@ class HubBuilder:
             self._clear_visible_months(worksheet, row_index)
             return
         total_vnd_by_period: dict[str, float] = {}
-        component_usd_by_period: dict[str, dict[str, float]] = defaultdict(dict)
+        component_usd_by_period: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
         component_terms_by_period: dict[str, dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
         account_codes: set[int] = set()
 
@@ -1225,7 +1225,7 @@ class HubBuilder:
                 parts = description.split("|")
                 if len(parts) >= 3:
                     component_key = parts[2]
-                    component_usd_by_period[period][component_key] = float(row["amount_usd"] or 0.0)
+                    component_usd_by_period[period][component_key] += float(row["amount_usd"] or 0.0)
 
         account_code = self._resolve_it_system_account_code(cc_code, account_codes)
         if account_code is None:
@@ -1239,24 +1239,21 @@ class HubBuilder:
         self._clear_visible_months(worksheet, row_index)
         for offset, period in enumerate(self.fy_months):
             component_terms = component_terms_by_period.get(period, {})
+            component_values = component_usd_by_period.get(period, {})
             ordered_terms = []
             for key in IT_COMPONENT_ORDER:
-                for quantity, unit_price_usd in component_terms.get(key, []):
-                    ordered_terms.append(f"{self._format_number(quantity)}*{self._format_number(unit_price_usd)}")
+                key_terms = component_terms.get(key, [])
+                if key_terms:
+                    for quantity, unit_price_usd in key_terms:
+                        ordered_terms.append(f"{self._format_number(quantity)}*{self._format_number(unit_price_usd)}")
+                else:
+                    component_usd = float(component_values.get(key, 0.0))
+                    if component_usd > 0:
+                        ordered_terms.append(self._format_number(component_usd))
 
-            component_values = component_usd_by_period.get(period, {})
-            ordered_values = [
-                float(component_values[key])
-                for key in IT_COMPONENT_ORDER
-                if float(component_values.get(key, 0.0)) > 0
-            ]
             cell = worksheet.cell(row=row_index, column=VISIBLE_MONTH_START_COL + offset)
             if ordered_terms:
                 cell.value = f"=ROUND(({'+'.join(ordered_terms)})*$B$2,0)"
-                continue
-            if ordered_values:
-                formula = "+".join(self._format_number(value) for value in ordered_values)
-                cell.value = f"=ROUND(({formula})*$B$2,0)"
                 continue
 
             total_amount = float(total_vnd_by_period.get(period, 0.0))
@@ -1866,6 +1863,8 @@ class HubBuilder:
         target_cc = str(cc_code).strip() if cc_code else None
         if target_cc is None:
             return False
+        if os.path.normcase(os.path.abspath(output_path)) == os.path.normcase(os.path.abspath(template_path)):
+            raise ValueError("Đường dẫn tệp kết quả không được ghi đè lên tệp mẫu FORM đầu vào.")
 
         fact_count = self._fact_count_for_cc(target_cc)
         if fact_count <= 0:

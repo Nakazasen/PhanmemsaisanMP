@@ -143,27 +143,41 @@ def _parse_manual_special_legacy_starts(values: list[str] | tuple[str, ...]) -> 
     return starts
 
 
-def _stage_manual_special_cost_source(run_context, cc_code: object) -> tuple[str | None, str]:
+def _stage_manual_special_cost_source(
+    run_context,
+    cc_code: object,
+    *,
+    preferred_name: str | None = None,
+) -> tuple[str | None, str]:
     """Snapshot the published CC workbook before export can replace it."""
+    from src.utils.template_resolver import find_output_workbook_for_cc
+
     normalized_cc = str(cc_code).strip()
-    workbook_name = f"MP_CC_{normalized_cc}.xlsx"
     legacy_starts = getattr(run_context, "manual_special_legacy_starts", {}) or {}
     has_legacy_start = normalized_cc in legacy_starts
 
     def is_preservation_source(path: Path) -> bool:
         return has_legacy_start or has_saved_manual_special_cost_layout(path, normalized_cc)
 
-    current = Path(run_context.output_dir) / workbook_name
-    if current.is_file() and is_preservation_source(current):
+    current = find_output_workbook_for_cc(
+        run_context.output_dir,
+        normalized_cc,
+        preferred_name=preferred_name,
+    )
+    if current is not None and current.is_file() and is_preservation_source(current):
         snapshot_root = Path(run_context.workspace_dir or Path(run_context.output_dir).parent) / "manual_special_sources"
         snapshot_root.mkdir(parents=True, exist_ok=True)
-        snapshot = snapshot_root / workbook_name
+        snapshot = snapshot_root / current.name
         shutil.copy2(current, snapshot)
         return str(snapshot), "current_fiscal_year"
     inherited_dir = getattr(run_context, "manual_special_inheritance_dir", None)
     if inherited_dir:
-        inherited = Path(inherited_dir) / workbook_name
-        if inherited.is_file() and is_preservation_source(inherited):
+        inherited = find_output_workbook_for_cc(
+            inherited_dir,
+            normalized_cc,
+            preferred_name=preferred_name,
+        )
+        if inherited is not None and inherited.is_file() and is_preservation_source(inherited):
             return str(inherited), "previous_fiscal_year"
     return None, "new_fiscal_year"
 
@@ -824,8 +838,15 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
     explicit_admin_consumables_export = admin_consumables_export
     explicit_system_cost_export = system_cost_export
     explicit_complete_v1 = mp_saisan_complete_v1
-    template_ext = os.path.splitext(str(template_path))[1].lower()
-    template_is_excel = template_ext in {".xlsx", ".xlsm", ".xltx", ".xltm"}
+    from src.utils.template_resolver import (
+        is_excel_template_source,
+        list_output_workbooks,
+        resolve_cc_template_and_output_name,
+        resolve_master_template_file,
+    )
+    from src.services.fiscal_run import _template_validation_error
+
+    template_is_excel = is_excel_template_source(template_path)
 
     if file_order_export_v2 and fixed_assets_reference_skeleton_export:
         return False, (
@@ -998,6 +1019,8 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             for issue in skipped_source_issues:
                 log_callback(f"  - {issue.as_text()} | tác động={issue.impact}")
             log_callback("Các phần bị ảnh hưởng không dùng dữ liệu từ lần chạy cũ.")
+        for issue in getattr(preflight, "warning_issues", ()):
+            log_callback(f"CẢNH BÁO — {issue.reason}")
         if stage_evidence is not None:
             stage_evidence.complete(details={
                 "status": "INCOMPLETE" if incomplete_run else "PASS",
@@ -1062,6 +1085,7 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             uniform_eligibility_path=uniform_paths[0] if uniform_paths else None,
             include_allocation_rules=bool(allocation_paths or content_rules),
             include_uniform_entitlements=bool(uniform_paths),
+            allow_unmatched_uniform_ccs=True,
             content_rules=content_rules,
         )
 
@@ -1325,9 +1349,16 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
         if target_cc:
             # Single Export
             log_callback(f"Đang xuất riêng mã bộ phận: {target_cc}")
-            out_path = os.path.join(output_dir, f"MP_CC_{target_cc}.xlsx")
+            cc_template_path, output_filename = resolve_cc_template_and_output_name(
+                template_path, target_cc, multi_cc=False
+            )
+            if os.path.isdir(template_path):
+                cc_template_error = _template_validation_error(cc_template_path)
+                if cc_template_error:
+                    raise ValueError(f"{os.path.basename(cc_template_path)}: {cc_template_error}")
+            out_path = os.path.join(output_dir, output_filename)
             manual_special_source, manual_special_source_kind = _stage_manual_special_cost_source(
-                run_context, target_cc
+                run_context, target_cc, preferred_name=output_filename
             )
             complete_v1_primary_path = None
             if mp_saisan_complete_v1 and run_context.reference_policy != REFERENCE_POLICY_DISABLED:
@@ -1337,7 +1368,7 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
                     reference_map_path=reference_map_path,
                     fiscal_year=fiscal_year,
                 )
-            if not builder.export_to_template(template_path, out_path, cc_code=target_cc):
+            if not builder.export_to_template(cc_template_path, out_path, cc_code=target_cc):
                 raise ValueError(
                     f"Trung tâm chi phí {target_cc} không có dữ liệu chi phí để xuất sang mẫu FORM (fact_count <= 0). "
                     "Vui lòng kiểm tra lại các tệp nguồn chi phí đã được bật trong Thứ tự tệp nguồn."
@@ -1464,11 +1495,18 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
 
             count = 0
             for cc in all_ccs:
-                out_path = os.path.join(output_dir, f"MP_CC_{cc}.xlsx")
-                manual_special_source, manual_special_source_kind = _stage_manual_special_cost_source(
-                    run_context, cc
+                cc_template_path, output_filename = resolve_cc_template_and_output_name(
+                    template_path, cc, multi_cc=True
                 )
-                if builder.export_to_template(template_path, out_path, cc_code=cc):
+                if os.path.isdir(template_path):
+                    cc_template_error = _template_validation_error(cc_template_path)
+                    if cc_template_error:
+                        raise ValueError(f"{os.path.basename(cc_template_path)}: {cc_template_error}")
+                out_path = os.path.join(output_dir, output_filename)
+                manual_special_source, manual_special_source_kind = _stage_manual_special_cost_source(
+                    run_context, cc, preferred_name=output_filename
+                )
+                if builder.export_to_template(cc_template_path, out_path, cc_code=cc):
                     if facility_file_order_export and facility_source_path:
                         apply_facility_file_order_to_workbook(
                             workbook_path=out_path,
@@ -1596,11 +1634,7 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
                     "Các phần bị ảnh hưởng không dùng dữ liệu từ lần chạy cũ.\n"
                 )
             log_callback(f"Đã ghi nhãn kết quả chưa đầy đủ: {marker_path}")
-        output_workbooks = [
-            os.path.join(output_dir, name)
-            for name in os.listdir(output_dir)
-            if name.lower().endswith(".xlsx") and name.startswith("MP_CC_")
-        ]
+        output_workbooks = [str(path) for path in list_output_workbooks(output_dir)]
         exchange_results = [
             audit_exchange_rate_workbook(path, exchange_rate) for path in output_workbooks
         ]
@@ -1643,7 +1677,7 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
                 raise ValueError("Xem trước Cơ sở vật chất theo thứ tự nguồn cần tham số --target-cc.")
             preview_cc = target_cc
             preview_path = write_facility_file_order_preview_workbook(
-                template_path=template_path,
+                template_path=resolve_master_template_file(template_path),
                 facility_source_path=facility_source_path,
                 output_path=preview_output,
                 cost_center=preview_cc,

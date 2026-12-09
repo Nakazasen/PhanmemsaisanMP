@@ -515,15 +515,35 @@ def _is_under_internal(path: str) -> bool:
 
 
 def _validate_selected_template(path: str, fiscal_year: int = 2027) -> str | None:
+    from src.utils.template_resolver import (
+        iter_template_workbooks,
+        resolve_master_template_file,
+        scan_template_directory,
+    )
+
     external_template = _external_template_path(fiscal_year)
-    if not os.path.isfile(path):
-        return t("err_template_not_found", template=external_template)
-    if _is_legacy_root_template(path):
-        return t("err_template_legacy_root", template=external_template)
-    if _is_under_internal(path) and os.path.exists(external_template):
-        return t("err_template_in_internal", template=external_template)
+    if os.path.isdir(path):
+        if _is_under_internal(path) and os.path.exists(external_template):
+            return t("err_template_in_internal", template=external_template)
+        if not iter_template_workbooks(path):
+            return "Thư mục mẫu FORM không có tệp .xlsx nào."
+        cc_map, duplicates, _missing_cc = scan_template_directory(path)
+        if duplicates:
+            details = "; ".join(f"{cc}: {', '.join(names)}" for cc, names in list(duplicates.items())[:5])
+            return f"Thư mục mẫu FORM có nhiều tệp trùng mã phòng tại ô B5: {details}."
+        if not cc_map:
+            return "Thư mục mẫu FORM không có tệp 各予定 nào ghi mã phòng hợp lệ tại ô B5."
+        target_file = resolve_master_template_file(path)
+    else:
+        if not os.path.isfile(path):
+            return t("err_template_not_found", template=external_template)
+        if _is_legacy_root_template(path):
+            return t("err_template_legacy_root", template=external_template)
+        if _is_under_internal(path) and os.path.exists(external_template):
+            return t("err_template_in_internal", template=external_template)
+        target_file = path
     try:
-        workbook = openpyxl.load_workbook(path, read_only=True, data_only=False)
+        workbook = openpyxl.load_workbook(target_file, read_only=True, data_only=False)
     except Exception:
         return t("err_template_open_failed", template=external_template)
     try:
@@ -699,6 +719,12 @@ def _uniform_policy_warning(issue) -> str | None:
             headers=duplicate_headers,
         )
 
+    if code == "UNIFORM_CC_PARTIAL_COVERAGE":
+        return (
+            f"{reason}\n"
+            "Cách xử lý: Bấm Không để mở “Quy định đồng phục” và tick 〇 bổ sung cho phòng mới, "
+            "hoặc bấm Có để bỏ qua riêng các phòng chưa cấu hình."
+        )
     if code == "MISSING_SOURCE" or not str(getattr(issue, "path", "") or "").strip():
         return t("preflight_uniform_not_selected_warning")
     if "không tồn tại" in normalized_reason or "not found" in normalized_reason:
@@ -723,7 +749,7 @@ _PREFLIGHT_CATEGORY_LABELS = {
     "uniform_policy": "Bảng đồng phục & cốc xếp",
     "source_dir": "Thư mục nguồn chi phí",
     "source_inventory": "Kiểm kê tệp nguồn",
-    "form_uniform_master": "Danh mục đồng phục trên FORM",
+    "form_uniform_master": "Bảng quyền lợi đồng phục & cốc xếp",
 }
 
 
@@ -1352,8 +1378,11 @@ class MPManagerApp:
 
     @staticmethod
     def _initial_exchange_rate(template_path: str) -> str:
+        from src.utils.template_resolver import resolve_master_template_file
+
         try:
-            return f"{read_exchange_rate_from_form(template_path):.0f}"
+            source = resolve_master_template_file(template_path) if os.path.isdir(str(template_path or "")) else template_path
+            return f"{read_exchange_rate_from_form(source):.0f}"
         except Exception:
             return ""
 
@@ -1442,7 +1471,17 @@ class MPManagerApp:
             else:
                 command = None
             if command is not None:
-                ttk.Button(dialog, text=t("btn_choose"), command=command).grid(row=row, column=2, padx=(0, 12), pady=8)
+                if key_name == "uniform_policy":
+                    row_btns = ttk.Frame(dialog)
+                    row_btns.grid(row=row, column=2, padx=(0, 12), pady=8, sticky="e")
+                    ttk.Button(row_btns, text=t("btn_choose"), command=command).pack(side="left")
+                    ttk.Button(
+                        row_btns,
+                        text="Chỉnh sửa...",
+                        command=lambda var=variable: self.open_uniform_policy_editor(target_var=var),
+                    ).pack(side="left", padx=(6, 0))
+                else:
+                    ttk.Button(dialog, text=t("btn_choose"), command=command).grid(row=row, column=2, padx=(0, 12), pady=8)
 
         ttk.Label(
             dialog,
@@ -1745,8 +1784,22 @@ class MPManagerApp:
         self.template_lbl.grid(row=3, column=0, sticky="w", pady=(14, 4))
         self.template_path_entry = ttk.Entry(container, textvariable=self.template_path)
         self.template_path_entry.grid(
-            row=3, column=1, columnspan=2, sticky="ew"
+            row=3, column=1, sticky="ew", padx=(0, 8), pady=(14, 4)
         )
+        template_buttons = ttk.Frame(container)
+        template_buttons.grid(row=3, column=2, sticky="w", pady=(14, 4))
+        self.browse_template_file_btn = ttk.Button(
+            template_buttons,
+            text="Chọn file...",
+            command=self.browse_template,
+        )
+        self.browse_template_file_btn.pack(side="left")
+        self.browse_template_dir_btn = ttk.Button(
+            template_buttons,
+            text="Chọn thư mục...",
+            command=self.browse_template_dir,
+        )
+        self.browse_template_dir_btn.pack(side="left", padx=(6, 0))
 
         self.cost_source_lbl = ttk.Label(container, text=t("cost_source_dir_label"))
         self.cost_source_lbl.grid(row=4, column=0, sticky="w", pady=4)
@@ -1836,6 +1889,7 @@ class MPManagerApp:
             ("manual_headcount_btn", self.open_headcount_editor_v2),
             ("event_driver_btn", self.open_event_driver_editor),
             ("source_order_btn", self.open_source_order_editor),
+            ("uniform_policy_btn", self.open_uniform_policy_editor),
             ("output_cost_row_order_btn", self.open_output_cost_row_ordering),
             ("install_update_btn", self.install_application_update),
             ("variance_analysis_btn", self.open_variance_tab),
@@ -2434,7 +2488,12 @@ class MPManagerApp:
 
     def browse_template(self):
         current = self.template_path.get().strip()
-        initial_dir = os.path.dirname(current) if os.path.isfile(current) else BASE_DIR
+        if os.path.isdir(current):
+            initial_dir = current
+        elif os.path.isfile(current):
+            initial_dir = os.path.dirname(current)
+        else:
+            initial_dir = BASE_DIR
         path = filedialog.askopenfilename(initialdir=initial_dir, filetypes=[(t("excel_file_type"), "*.xlsx")])
         if path:
             validation_error = _validate_selected_template(path, self._current_fiscal_year())
@@ -2444,6 +2503,82 @@ class MPManagerApp:
             self.template_path.set(path)
             self._save_path_preference("template_path", path, "Selected FORM template")
             self._reload_exchange_rate_from_template()
+
+    def browse_template_dir(self):
+        current = self.template_path.get().strip()
+        if os.path.isdir(current):
+            initial_dir = current
+        elif os.path.isfile(current):
+            initial_dir = os.path.dirname(current)
+        else:
+            initial_dir = BASE_DIR
+        path = filedialog.askdirectory(initialdir=initial_dir)
+        if path:
+            validation_error = _validate_selected_template(path, self._current_fiscal_year())
+            if validation_error:
+                messagebox.showerror(t("invalid_template_title"), validation_error)
+                return
+            self.template_path.set(path)
+            self._save_path_preference("template_path", path, "Selected FORM template directory")
+            self._reload_exchange_rate_from_template()
+
+    def open_uniform_policy_editor(self, *, target_var: tk.StringVar | None = None):
+        if self._focus_existing_editor("_uniform_policy_editor"):
+            return
+        from src.services.fiscal_run import resolve_uniform_policy_path
+        from src.services.uniform_policy_store import shared_uniform_policy_path
+        from src.ui.uniform_policy_dialog import build_uniform_policy_editor
+
+        fiscal_year = self._current_fiscal_year()
+        paths = self._project_paths(fiscal_year)
+        shared_path = shared_uniform_policy_path(fiscal_year, runtime_root=self.project.root_dir)
+        current_policy = target_var.get().strip() if target_var is not None else (paths.uniform_policy_path or "")
+
+        def _handle_saved(saved_path: str) -> None:
+            self.project.update_fiscal_paths(fiscal_year, uniform_policy_path=saved_path)
+            self.project.save()
+            if target_var is not None:
+                target_var.set(saved_path)
+            self._mark_preflight_stale(force_refresh=True)
+            self.log(f"Đã lưu bảng quy định đồng phục FY{fiscal_year}: {saved_path}")
+
+        def _handle_published_lan(published_path: str) -> None:
+            auto_resolved = resolve_uniform_policy_path(fiscal_year, base_dir=self.project.root_dir)
+            matches_auto = bool(
+                auto_resolved
+                and os.path.normcase(os.path.abspath(auto_resolved))
+                == os.path.normcase(os.path.abspath(published_path))
+            )
+            stored_value = "" if matches_auto else published_path
+            self.project.update_fiscal_paths(fiscal_year, uniform_policy_path=stored_value)
+            self.project.save()
+            if target_var is not None:
+                target_var.set(stored_value)
+            self._mark_preflight_stale(force_refresh=True)
+            self.log(f"Đã xuất bảng quy định đồng phục FY{fiscal_year} lên LAN dùng chung: {published_path}")
+
+        def _handle_deleted(removed_path: str) -> None:
+            active = self._project_paths(fiscal_year).uniform_policy_path or ""
+            if active and os.path.normcase(os.path.abspath(active)) == os.path.normcase(os.path.abspath(removed_path)):
+                self.project.update_fiscal_paths(fiscal_year, uniform_policy_path="")
+                self.project.save()
+            if target_var is not None:
+                target_var.set("")
+            self._mark_preflight_stale(force_refresh=True)
+            self.log(f"Đã xóa bảng quy định đồng phục FY{fiscal_year}: {removed_path}")
+
+        editor = build_uniform_policy_editor(
+            self.root,
+            fiscal_year=fiscal_year,
+            project_root=self.project.root_dir,
+            template_path=self.template_path.get().strip(),
+            current_policy_path=current_policy or None,
+            on_saved=_handle_saved,
+            on_deleted=_handle_deleted,
+            shared_policy_path=shared_path,
+            on_published_lan=_handle_published_lan,
+        )
+        self._register_singleton_editor("_uniform_policy_editor", editor)
 
     def browse_source_dir(self):
         initial_dir = self.source_dir.get().strip()
@@ -2734,14 +2869,15 @@ class MPManagerApp:
             save_cost_row_order,
         )
 
-        match = re.search(r"MP_CC_([^\\/]+)\.xlsx$", os.path.basename(workbook_path), re.IGNORECASE)
-        if not match:
+        from src.utils.template_resolver import read_workbook_cc_code
+
+        cc_code = read_workbook_cc_code(workbook_path, fallback_filename=True)
+        if not cc_code:
             messagebox.showerror(
                 t("output_cost_row_order_title"),
                 t("output_cost_row_order_invalid_file"),
             )
             return
-        cc_code = match.group(1).strip()
         try:
             rows = read_cost_rows(workbook_path, cc_code)
             has_override = has_saved_cost_row_order(workbook_path, cc_code)
@@ -5206,10 +5342,28 @@ class MPManagerApp:
                 self._mark_preflight_stale()
                 return
 
-            if getattr(approved_report, "skipped_issues", ()):
+            if len(selected_ccs) > 1 and os.path.isfile(template) and os.path.basename(template).lower() != "form.xlsx":
+                from src.utils.template_resolver import read_workbook_cc_code
+
+                template_cc = read_workbook_cc_code(template, fallback_filename=False)
+                if template_cc:
+                    messagebox.showerror(
+                        t("invalid_template_title"),
+                        f"Tệp mẫu {os.path.basename(template)} thuộc riêng mã phòng {template_cc}, "
+                        f"không thể giữ nguyên tên khi chạy {len(selected_ccs)} phòng. "
+                        "Hãy bấm “Chọn thư mục...” để trỏ tới thư mục chứa các tệp 各予定 từng phòng, "
+                        "hoặc chọn tệp FORM.xlsx chung.",
+                    )
+                    return
+
+            prompt_issues = (
+                *getattr(approved_report, "skipped_issues", ()),
+                *getattr(approved_report, "warning_issues", ()),
+            )
+            if prompt_issues:
                 warning_lines = "\n".join(
                     f"• {_localized_preflight_issue_warning(issue)}"
-                    for issue in approved_report.skipped_issues
+                    for issue in prompt_issues
                 )
                 proceed_incomplete = messagebox.askyesno(
                     t("confirm_incomplete_run_title"),
@@ -5437,13 +5591,16 @@ class MPManagerApp:
         target_cc: str,
     ) -> None:
         """Copy one verified private run result into the not-yet-public batch stage."""
+        from src.utils.template_resolver import find_output_workbook_for_cc
+
         source = os.fspath(source_output)
-        workbook_name = f"MP_CC_{target_cc}.xlsx"
-        workbook = os.path.join(source, workbook_name)
-        if not os.path.isfile(workbook):
-            raise FileNotFoundError(f"Không tìm thấy sổ làm việc đã hoàn tất cho CC {target_cc}: {workbook}")
+        workbook_path = find_output_workbook_for_cc(source, target_cc)
+        if workbook_path is None or not workbook_path.is_file():
+            raise FileNotFoundError(
+                f"Không tìm thấy sổ làm việc đã hoàn tất cho CC {target_cc} trong: {source}"
+            )
         destination = os.fspath(staged_output_root)
-        shutil.copy2(workbook, os.path.join(destination, workbook_name))
+        shutil.copy2(workbook_path, os.path.join(destination, workbook_path.name))
         reports = os.path.join(source, "BAO_CAO_KIEM_TRA")
         if os.path.isdir(reports):
             staged_reports = os.path.join(destination, "BAO_CAO_KIEM_TRA")

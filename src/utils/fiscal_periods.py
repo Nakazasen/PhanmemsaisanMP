@@ -88,6 +88,7 @@ def fiscal_month_labels(fiscal_year: int) -> list[tuple[int, str, str]]:
 
 
 _SYSTEM_PERIOD_PATTERN = re.compile(r"(?<!\d)(20\d{2})(0[1-9]|1[0-2])(?!\d)")
+_SYSTEM_FY_PATTERN = re.compile(r"(?<!\d)(?:MP)?FY\s*(20\d{2})(?!\d)", re.IGNORECASE)
 _SYSTEM_MONTH_YEAR_PATTERN = re.compile(
     r"(?i)(?<![A-Za-z])"
     r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
@@ -150,8 +151,46 @@ def _expand_system_period_range(start: str, end: str, *, path: str) -> tuple[str
     return tuple(periods)
 
 
-def system_source_periods_for_file(path: str | Path, fiscal_year: int) -> tuple[str, ...]:
-    """Parse one filename into one month or an inclusive month range within FY."""
+def _matches_single_full_fy(path: str | Path, fiscal_year: int) -> bool:
+    """Return True when filename (or parent folders if unnamed) uniquely targets *fiscal_year*."""
+    expected = int(fiscal_year)
+    candidate = Path(path)
+    filename_years = tuple(sorted({int(match.group(1)) for match in _SYSTEM_FY_PATTERN.finditer(candidate.name)}))
+    if filename_years:
+        return filename_years == (expected,)
+    parent_years = tuple(
+        sorted({
+            int(match.group(1))
+            for part in candidate.parent.parts
+            for match in _SYSTEM_FY_PATTERN.finditer(part)
+        })
+    )
+    return parent_years == (expected,)
+
+
+def is_single_full_fy_system_source(
+    path: str | Path,
+    fiscal_year: int,
+    *,
+    total_files: int,
+) -> bool:
+    """Return True when a sole System Cost file relies on its FY marker for all 12 periods."""
+    if int(total_files) != 1 or not _matches_single_full_fy(path, fiscal_year):
+        return False
+    try:
+        system_source_periods_for_file(path, fiscal_year, allow_single_full_fy=False)
+    except SystemSourcePeriodError as exc:
+        return exc.code == "SYSTEM_PERIOD_UNRECOGNIZED"
+    return False
+
+
+def system_source_periods_for_file(
+    path: str | Path,
+    fiscal_year: int,
+    *,
+    allow_single_full_fy: bool = False,
+) -> tuple[str, ...]:
+    """Parse one filename into one month, an inclusive month range, or full FY when sole file."""
     path_text = str(path)
     filename = Path(path_text).name
     explicit = [
@@ -167,6 +206,8 @@ def system_source_periods_for_file(path: str | Path, fiscal_year: int) -> tuple[
         if period not in markers:
             markers.append(period)
     if not markers:
+        if allow_single_full_fy and _matches_single_full_fy(path_text, fiscal_year):
+            return tuple(fiscal_periods(fiscal_year))
         raise SystemSourcePeriodError(
             "SYSTEM_PERIOD_UNRECOGNIZED",
             f"Không xác định được kỳ từ tên file System Cost: {filename}. "
@@ -208,16 +249,22 @@ def map_system_source_periods(
     fiscal_year: int,
     *,
     require_complete: bool = True,
+    allow_single_full_fy: bool = False,
 ) -> tuple[SystemSourcePeriodAssignment, ...]:
     """Return deterministic file-to-period assignments and reject overlap/gaps."""
+    path_list = [str(raw_path) for raw_path in paths]
+    single_full_fy = bool(allow_single_full_fy) and len(path_list) == 1
     expected = tuple(fiscal_periods(fiscal_year))
     order = {period: index for index, period in enumerate(expected)}
     assignments: list[SystemSourcePeriodAssignment] = []
     owners: dict[str, str] = {}
 
-    for raw_path in paths:
-        path = str(raw_path)
-        covered = system_source_periods_for_file(path, fiscal_year)
+    for path in path_list:
+        covered = system_source_periods_for_file(
+            path,
+            fiscal_year,
+            allow_single_full_fy=single_full_fy,
+        )
         duplicates = tuple(period for period in covered if period in owners)
         if duplicates:
             conflicting = tuple(dict.fromkeys((*(owners[period] for period in duplicates), path)))

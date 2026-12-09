@@ -27,10 +27,16 @@ from src.utils.fiscal_periods import (
     SystemSourcePeriodError,
     fiscal_baseline_period,
     fiscal_periods,
+    is_single_full_fy_system_source,
     map_system_source_periods,
     system_source_periods_for_file,
 )
 from src.utils.source_manifest import read_source_manifest, resolve_manifest_files
+from src.utils.template_resolver import (
+    iter_template_workbooks,
+    resolve_master_template_file,
+    scan_template_directory,
+)
 
 
 SOURCE_CATEGORIES = (
@@ -49,6 +55,7 @@ REQUIRED_SOURCE_CATEGORIES = SOURCE_CATEGORIES
 ISSUE_BLOCKING = "BLOCKING"
 ISSUE_SOURCE_SKIPPED = "SOURCE_SKIPPED"
 ISSUE_CONTINUABLE_MISSING_SOURCE = ISSUE_SOURCE_SKIPPED
+ISSUE_WARNING = "WARNING"
 ISSUE_INFORMATION = "INFORMATION"
 SOURCE_SCOPED_CATEGORIES = frozenset(SOURCE_CATEGORIES) | {
     "source_inventory",
@@ -124,11 +131,15 @@ class SourceIssue:
 
     @property
     def is_continuable(self) -> bool:
-        return self.severity == ISSUE_SOURCE_SKIPPED
+        return self.severity in {ISSUE_SOURCE_SKIPPED, ISSUE_WARNING}
 
     @property
     def is_source_skipped(self) -> bool:
         return self.severity == ISSUE_SOURCE_SKIPPED
+
+    @property
+    def is_warning(self) -> bool:
+        return self.severity == ISSUE_WARNING
 
     def as_dict(self) -> dict[str, object]:
         candidate = Path(self.path) if self.path else None
@@ -293,6 +304,10 @@ class RunPreflightReport:
     @property
     def skipped_issues(self) -> tuple[SourceIssue, ...]:
         return tuple(issue for issue in self.issues if issue.is_source_skipped)
+
+    @property
+    def warning_issues(self) -> tuple[SourceIssue, ...]:
+        return tuple(issue for issue in self.issues if issue.is_warning)
 
     @property
     def continuable_issues(self) -> tuple[SourceIssue, ...]:
@@ -495,6 +510,7 @@ def resolve_uniform_policy_path(
     explicit_path: str | None = None,
     *,
     base_dir: str | os.PathLike[str] | None = None,
+    shared_policy_root: str | os.PathLike[str] | None = None,
 ) -> str | None:
     if explicit_path:
         explicit = Path(explicit_path).resolve()
@@ -521,6 +537,20 @@ def resolve_uniform_policy_path(
         return str(explicit)
 
     root = Path(base_dir) if base_dir else _base_dir()
+    from src.services.uniform_policy_store import shared_uniform_policy_path
+
+    shared_text = shared_uniform_policy_path(
+        fiscal_year,
+        runtime_root=root,
+        shared_root=shared_policy_root,
+    )
+    if shared_text:
+        shared_candidate = Path(shared_text)
+        try:
+            if shared_candidate.is_file() and _is_uniform_policy(shared_candidate):
+                return str(shared_candidate.resolve())
+        except Exception:
+            pass
     annual_dir = root / "raw" / f"FY{fiscal_year}"
     candidates = []
     if annual_dir.is_dir():
@@ -857,10 +887,19 @@ def _workbook_period_coverage(path: str, fiscal_year: int) -> tuple[str, ...]:
     return tuple(period for period in fiscal_periods(fiscal_year) if period in values)
 
 
-def _filename_period_coverage(path: str, fiscal_year: int) -> tuple[str, ...]:
+def _filename_period_coverage(
+    path: str,
+    fiscal_year: int,
+    *,
+    allow_single_full_fy: bool = False,
+) -> tuple[str, ...]:
     """Return shared System Cost filename coverage for the audit table."""
     try:
-        return system_source_periods_for_file(path, fiscal_year)
+        return system_source_periods_for_file(
+            path,
+            fiscal_year,
+            allow_single_full_fy=allow_single_full_fy,
+        )
     except SystemSourcePeriodError:
         return ()
 
@@ -1149,14 +1188,33 @@ def _preflight_checks(
     if any(issue.category == "form_uniform_master" for issue in issues):
         candidates.append(("form_uniform_master", context.uniform_policy_path or context.template_path))
     checks: list[SourceCheck] = []
+    total_system_files = len(sources.get("it_simulation", ()))
     for category, path in candidates:
-        is_file = bool(path) and Path(path).is_file()
-        evidence = inspect_fiscal_year_evidence(path) if is_file else FiscalYearEvidence(path)
+        candidate_path = Path(path) if path else None
+        is_file = bool(candidate_path) and candidate_path.is_file()
+        is_template_dir = category == "template" and bool(candidate_path) and candidate_path.is_dir()
+        evidence_target = path
+        if is_template_dir:
+            try:
+                evidence_target = resolve_master_template_file(path)
+            except FileNotFoundError:
+                evidence_target = ""
+        evidence = (
+            inspect_fiscal_year_evidence(evidence_target)
+            if evidence_target and Path(evidence_target).is_file()
+            else FiscalYearEvidence(path)
+        )
         related = [
             issue for issue in issues
             if issue.category == category and (not issue.path or issue.path == path or path in issue.path)
         ]
         issue = related[0] if related else None
+        single_full_fy_system = (
+            category == "it_simulation"
+            and is_file
+            and issue is None
+            and is_single_full_fy_system_source(path, context.fiscal_year, total_files=total_system_files)
+        )
         checks.append(SourceCheck(
             category=category,
             selected_path=path,
@@ -1164,6 +1222,7 @@ def _preflight_checks(
             expected_fiscal_year=context.fiscal_year,
             status=(
                 "SKIPPED" if issue and issue.is_source_skipped else
+                "WARNING" if issue and issue.is_warning else
                 "FAILED" if issue else
                 "OK"
             ),
@@ -1174,13 +1233,19 @@ def _preflight_checks(
             ),
             period_coverage=(
                 issue.period_coverage if issue and issue.period_coverage else
-                _filename_period_coverage(path, context.fiscal_year) if category == "it_simulation" and is_file else
+                _filename_period_coverage(
+                    path,
+                    context.fiscal_year,
+                    allow_single_full_fy=total_system_files == 1,
+                ) if category == "it_simulation" and is_file else
                 _workbook_period_coverage(path, context.fiscal_year) if is_file else ()
             ),
             reason=(
                 issue.reason if issue else
                 f"Tỷ giá {context.exchange_rate:,.6g} từ {context.exchange_rate_source}."
                 if category == "exchange_rate" else
+                f"Chỉ có 1 tệp System Cost mang mốc FY{context.fiscal_year} (không ghi khoảng tháng); áp dụng cho đủ 12 kỳ FY{context.fiscal_year}."
+                if single_full_fy_system else
                 "Đã xác nhận nguồn phù hợp với lần chạy."
             ),
             required_action=issue.action if issue else "",
@@ -1188,8 +1253,7 @@ def _preflight_checks(
     return tuple(checks)
 
 
-def _template_validation_error(path: str) -> str | None:
-    candidate = Path(path)
+def _template_file_validation_error(candidate: Path) -> str | None:
     if candidate.name.lower() == "form_old.xlsx" or not candidate.is_file():
         return "FORM không tồn tại hoặc không đúng cấu trúc."
     try:
@@ -1219,35 +1283,83 @@ def _template_validation_error(path: str) -> str | None:
         workbook.close()
 
 
+def _template_validation_error(path: str) -> str | None:
+    candidate = Path(path)
+    if candidate.is_dir():
+        workbooks = iter_template_workbooks(candidate)
+        if not workbooks:
+            return "Thư mục mẫu FORM không có tệp .xlsx nào."
+        cc_map, duplicates, _missing_cc = scan_template_directory(candidate)
+        if duplicates:
+            summary = "; ".join(
+                f"{cc}: {', '.join(names)}" for cc, names in list(duplicates.items())[:5]
+            )
+            return f"Thư mục mẫu FORM có nhiều tệp trùng mã phòng tại ô B5: {summary}."
+        if not cc_map:
+            return "Thư mục mẫu FORM không có tệp 各予定 nào ghi mã phòng hợp lệ tại ô B5."
+        master = Path(resolve_master_template_file(candidate))
+        master_error = _template_file_validation_error(master)
+        if master_error:
+            return f"{master.name}: {master_error}"
+        return None
+    return _template_file_validation_error(candidate)
+
+
 def _template_looks_valid(path: str) -> bool:
     return _template_validation_error(path) is None
 
 
-def _validate_form_master_and_uniform(context: FiscalRunContext) -> str | None:
-    """Use production readers against an in-memory DB before calculation starts."""
-    if not Path(context.template_path).is_file() or not context.uniform_policy_path:
-        return None
+def _validate_form_master_and_uniform(context: FiscalRunContext) -> tuple[str | None, str | None]:
+    """Return ``(fatal_skip_error, partial_cc_warning)`` using production readers in memory."""
+    template_candidate = Path(context.template_path)
+    if (not template_candidate.is_file() and not template_candidate.is_dir()) or not context.uniform_policy_path:
+        return None, None
+    try:
+        master_template = resolve_master_template_file(template_candidate)
+    except FileNotFoundError:
+        return None, None
     import sqlite3
     from src.db.loader import load_accounts, load_cost_centers, load_uniform_entitlements
     from src.db.schema import create_schema
+    from src.services.uniform_policy_store import load_uniform_policy_table
 
     conn = sqlite3.connect(":memory:")
     try:
         create_schema(conn)
-        cc_count = load_cost_centers(conn, context.template_path)
-        account_count = load_accounts(conn, context.template_path)
+        cc_count = load_cost_centers(conn, master_template)
+        account_count = load_accounts(conn, master_template)
         if cc_count <= 0 or account_count <= 0:
-            return "FORM không đọc được danh mục phòng ban hoặc tài khoản."
+            return "FORM không đọc được danh mục phòng ban hoặc tài khoản.", None
         load_uniform_entitlements(
             conn,
             context.uniform_policy_path,
             fiscal_year=context.fiscal_year,
+            allow_unmatched_cost_centers=True,
         )
+        known_cc = {str(row[0]).strip() for row in conn.execute("SELECT code FROM dim_cost_centers")}
+        policy_table = load_uniform_policy_table(context.uniform_policy_path)
+        source_cc = {row.cc_code for row in policy_table.rows}
+        missing_cc = sorted(known_cc - source_cc)
+        unknown_cc = sorted(source_cc - known_cc)
+        if missing_cc or unknown_cc:
+            matched_count = len(known_cc & source_cc)
+            parts: list[str] = []
+            if missing_cc:
+                parts.append(
+                    f"Thiếu cấu hình đồng phục cho {len(missing_cc)} phòng mới: {', '.join(missing_cc)} "
+                    f"(chỉ bỏ qua phần đồng phục/cốc xếp của riêng các phòng này; "
+                    f"{matched_count} phòng còn lại vẫn tính bình thường)."
+                )
+            if unknown_cc:
+                parts.append(
+                    f"Có {len(unknown_cc)} phòng không còn trong FORM (sẽ được bỏ qua): {', '.join(unknown_cc)}."
+                )
+            return None, " ".join(parts)
     except Exception as exc:
-        return str(exc)
+        return str(exc), None
     finally:
         conn.close()
-    return None
+    return None, None
 
 
 def preflight_fiscal_run(
@@ -1371,6 +1483,7 @@ def preflight_fiscal_run(
 
     system_paths = sources.get("it_simulation", ())
     if system_paths:
+        allow_single_system_fy = len(system_paths) == 1
         rejected_system_paths = {
             issue.path for issue in issues
             if issue.category == "it_simulation" and issue.path in system_paths
@@ -1384,14 +1497,21 @@ def preflight_fiscal_run(
                     (path,),
                     context.fiscal_year,
                     require_complete=False,
+                    allow_single_full_fy=allow_single_system_fy,
                 )
             except SystemSourcePeriodError as exc:
+                action_hint = (
+                    "Có nhiều tệp System Cost không ghi khoảng tháng; hãy tắt bớt tệp cũ trong 'Thứ tự tệp nguồn' "
+                    "hoặc đảm bảo mỗi tệp thể hiện rõ khoảng kỳ."
+                    if not allow_single_system_fy and exc.code == "SYSTEM_PERIOD_UNRECOGNIZED"
+                    else "Đổi tên/chọn file thể hiện rõ khoảng kỳ; chỉ file này bị bỏ qua."
+                )
                 issues.append(SourceIssue(
                     "it_simulation",
                     path,
                     context.fiscal_year,
                     str(exc),
-                    "Đổi tên/chọn file thể hiện rõ khoảng kỳ; chỉ file này bị bỏ qua.",
+                    action_hint,
                     period_coverage=tuple(exc.periods),
                     code=exc.code,
                     severity=ISSUE_SOURCE_SKIPPED,
@@ -1406,6 +1526,7 @@ def preflight_fiscal_run(
                     valid_system_paths,
                     context.fiscal_year,
                     require_complete=False,
+                    allow_single_full_fy=allow_single_system_fy,
                 )
             except SystemSourcePeriodError as exc:
                 issues.append(SourceIssue(
@@ -1498,7 +1619,7 @@ def preflight_fiscal_run(
                 uniform_ready = True
 
     if uniform_ready:
-        master_uniform_error = _validate_form_master_and_uniform(context)
+        master_uniform_error, master_uniform_warning = _validate_form_master_and_uniform(context)
         if master_uniform_error:
             issues.append(SourceIssue(
                 "form_uniform_master",
@@ -1508,6 +1629,18 @@ def preflight_fiscal_run(
                 "Sửa policy hoặc FORM; policy đồng phục sẽ bị bỏ qua cho lần chạy hiện tại.",
                 severity=ISSUE_SOURCE_SKIPPED,
                 impact="Đồng phục/cốc xếp không được tính; các category khác vẫn được chạy.",
+            ))
+        elif master_uniform_warning:
+            issues.append(SourceIssue(
+                "form_uniform_master",
+                context.uniform_policy_path or context.template_path,
+                detect_fiscal_year(context.uniform_policy_path) if context.uniform_policy_path else None,
+                master_uniform_warning,
+                "Mở 'Quy định đồng phục' để tick 〇 bổ sung cho phòng mới (hoặc tiếp tục nếu chấp nhận bỏ qua riêng các phòng đó).",
+                status="WARNING",
+                code="UNIFORM_CC_PARTIAL_COVERAGE",
+                severity=ISSUE_WARNING,
+                impact="Chỉ bỏ qua đồng phục/cốc xếp của các phòng chưa cấu hình; các phòng đã cấu hình vẫn tính bình thường.",
             ))
 
     notify("Đang tổng hợp kết quả kiểm tra an toàn...")

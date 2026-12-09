@@ -49,7 +49,7 @@ def apply_system_cost_to_open_workbook(
     ws.cell(
         row=item.planned_row,
         column=NOTE_COL,
-        value=item.formula_policy if item.confidence == "HIGH" else item.note,
+        value=item.formula_policy,
     )
     if item.confidence == "HIGH":
         for offset, value in enumerate(item.month_values):

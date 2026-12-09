@@ -340,18 +340,25 @@ def publish_run_output(
         raise ValueError(f"Chế độ công bố không hợp lệ: {mode}")
 
     target_name: str | None = None
+    normalized_cc = ""
     if mode == "merge":
-        normalized_cc = str(target_cc or "").strip()
+        from src.utils.excel_helpers import normalize_cc_code
+        from src.utils.template_resolver import map_output_workbooks_by_cc
+
+        normalized_cc = normalize_cc_code(target_cc) or str(target_cc or "").strip()
         if not normalized_cc:
             raise ValueError("Công bố merge yêu cầu cost center đích.")
-        target_name = f"MP_CC_{normalized_cc}.xlsx"
-        staged_target = source / target_name
-        if not staged_target.is_file():
-            raise FileNotFoundError(f"Không có workbook CC đích để công bố: {staged_target}")
+        staged_by_cc = map_output_workbooks_by_cc(source, strict=True)
+        staged_target = staged_by_cc.get(normalized_cc)
+        if staged_target is None or not staged_target.is_file():
+            raise FileNotFoundError(
+                f"Không có workbook CC đích ({normalized_cc}) để công bố trong: {source}"
+            )
+        target_name = staged_target.name
         unexpected = [
             path.name
-            for path in source.glob("MP_CC_*.xlsx")
-            if path.name != target_name
+            for cc_key, path in staged_by_cc.items()
+            if cc_key != normalized_cc
         ]
         if unexpected:
             raise ValueError(
@@ -380,6 +387,15 @@ def publish_run_output(
                 )
             else:
                 shutil.copytree(destination, prepared)
+            from src.utils.template_resolver import find_output_workbook_for_cc
+
+            prior_target = None
+            try:
+                prior_target = find_output_workbook_for_cc(prepared, normalized_cc, preferred_name=target_name)
+            except ValueError:
+                prior_target = None
+            if prior_target is not None and prior_target.name != str(target_name) and prior_target.is_file():
+                prior_target.unlink()
             shutil.copy2(source / str(target_name), prepared / str(target_name))
             if staged_reports.is_dir():
                 prepared_reports = prepared / "BAO_CAO_KIEM_TRA"
