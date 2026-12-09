@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import Callable
 
 from src.engine.uniform_cup_rules import SOURCE_BACKED_UNIFORM_ITEM_SPECS
@@ -21,6 +21,12 @@ from src.services.uniform_policy_store import (
     sync_policy_with_form,
     verify_uniform_policy_edit_password,
 )
+from src.ui.window_layout import (
+    bind_dynamic_wraplength,
+    enable_window_minmax_buttons,
+    place_window_in_work_area,
+    transfer_modal_grab,
+)
 from src.utils.excel_helpers import normalize_cc_code
 
 _FIXED_COLUMNS = (
@@ -30,14 +36,42 @@ _FIXED_COLUMNS = (
     ("seq_no", "STT", 48, "center"),
 )
 _ITEM_SPECS = SOURCE_BACKED_UNIFORM_ITEM_SPECS
+# Display-only single-line label overrides; Tk 8.6.15 Treeheading.text drops text after '\n' on Windows,
+# so headings stay single-line and column widths are measured dynamically (keeping spec.header intact).
+_ITEM_DISPLAY_LABELS: dict[str, str] = {
+    "coat": "Áo khoác xanh Kyocera",
+}
+
+
+def _resolve_heading_font(style: ttk.Style | None) -> tkfont.Font | None:
+    if style is None:
+        return None
+    try:
+        font_spec = (
+            style.lookup("UniformPolicy.Treeview.Heading", "font")
+            or style.lookup("Treeview.Heading", "font")
+            or "TkHeadingFont"
+        )
+        if font_spec in tkfont.names():
+            return tkfont.nametofont(font_spec)
+        return tkfont.Font(font=font_spec)
+    except tk.TclError:
+        return None
+
+
+def _measure_heading_width(heading_font: tkfont.Font | None, text: str, *, min_width: int, pad: int = 20) -> int:
+    if heading_font is not None:
+        try:
+            return max(min_width, int(heading_font.measure(text)) + pad)
+        except tk.TclError:
+            pass
+    return max(min_width, len(text) * 7 + pad)
 
 
 def _prompt_add_cost_center(parent: tk.Misc, existing_codes: set[str]) -> UniformPolicyRow | None:
     dialog = tk.Toplevel(parent)
     dialog.title("Thêm phòng vào bảng đồng phục")
-    dialog.geometry("420x250")
     dialog.transient(parent)
-    dialog.grab_set()
     dialog.columnconfigure(1, weight=1)
 
     fields = (
@@ -50,16 +84,16 @@ def _prompt_add_cost_center(parent: tk.Misc, existing_codes: set[str]) -> Unifor
     vars_map: dict[str, tk.StringVar] = {}
     for row_index, (key, label) in enumerate(fields):
         ttk.Label(dialog, text=label).grid(row=row_index, column=0, sticky="w", padx=12, pady=6)
-        var = tk.StringVar()
+        var = tk.StringVar(master=dialog)
         vars_map[key] = var
-        entry = ttk.Entry(dialog, textvariable=var)
+        entry = ttk.Entry(dialog, textvariable=var, width=30)
         entry.grid(row=row_index, column=1, sticky="ew", padx=(0, 12), pady=6)
         if row_index == 0:
             entry.focus_set()
 
     result: list[UniformPolicyRow] = []
 
-    def confirm() -> None:
+    def confirm(_event: tk.Event | None = None) -> None:
         code = normalize_cc_code(vars_map["cc_code"].get())
         name = vars_map["name_jp"].get().strip()
         if not code:
@@ -83,40 +117,79 @@ def _prompt_add_cost_center(parent: tk.Misc, existing_codes: set[str]) -> Unifor
         )
         dialog.destroy()
 
+    def cancel(_event: tk.Event | None = None) -> None:
+        dialog.destroy()
+
     bar = ttk.Frame(dialog)
     bar.grid(row=len(fields), column=0, columnspan=2, sticky="e", padx=12, pady=12)
-    ttk.Button(bar, text="Hủy", command=dialog.destroy).pack(side="right")
+    ttk.Button(bar, text="Hủy", command=cancel).pack(side="right")
     ttk.Button(bar, text="Thêm", command=confirm).pack(side="right", padx=(0, 8))
-    dialog.wait_window()
+    dialog.bind("<Return>", confirm)
+    dialog.bind("<Escape>", cancel)
+    dialog.protocol("WM_DELETE_WINDOW", cancel)
+    place_window_in_work_area(
+        dialog,
+        440,
+        250,
+        parent=parent,
+        min_width=360,
+        min_height=220,
+        fit_content=True,
+    )
+    restore_grab = transfer_modal_grab(dialog, force=True)
+    try:
+        dialog.wait_window()
+    finally:
+        restore_grab()
     return result[0] if result else None
 
 
 def _prompt_pick_option(parent: tk.Misc, title: str, prompt: str, options: list[str]) -> int | None:
     dialog = tk.Toplevel(parent)
     dialog.title(title)
-    dialog.geometry("420x150")
     dialog.transient(parent)
-    dialog.grab_set()
     dialog.columnconfigure(0, weight=1)
 
-    ttk.Label(dialog, text=prompt, wraplength=390).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
-    selected = tk.StringVar(value=options[0] if options else "")
-    combo = ttk.Combobox(dialog, textvariable=selected, values=options, state="readonly")
+    prompt_lbl = ttk.Label(dialog, text=prompt, wraplength=410, justify="left")
+    prompt_lbl.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+    selected = tk.StringVar(master=dialog, value=options[0] if options else "")
+    combo = ttk.Combobox(dialog, textvariable=selected, values=options, state="readonly", width=44)
     combo.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
+    combo.focus_set()
 
     chosen: list[int] = []
 
-    def confirm() -> None:
+    def confirm(_event: tk.Event | None = None) -> None:
         index = combo.current()
         if index >= 0:
             chosen.append(index)
         dialog.destroy()
 
+    def cancel(_event: tk.Event | None = None) -> None:
+        dialog.destroy()
+
     bar = ttk.Frame(dialog)
     bar.grid(row=2, column=0, sticky="e", padx=12, pady=12)
-    ttk.Button(bar, text="Hủy", command=dialog.destroy).pack(side="right")
+    ttk.Button(bar, text="Hủy", command=cancel).pack(side="right")
     ttk.Button(bar, text="Áp dụng", command=confirm).pack(side="right", padx=(0, 8))
-    dialog.wait_window()
+    bind_dynamic_wraplength(dialog, (prompt_lbl,), padding=24, min_wrap=260)
+    dialog.bind("<Return>", confirm)
+    dialog.bind("<Escape>", cancel)
+    dialog.protocol("WM_DELETE_WINDOW", cancel)
+    place_window_in_work_area(
+        dialog,
+        440,
+        160,
+        parent=parent,
+        min_width=360,
+        min_height=145,
+        fit_content=True,
+    )
+    restore_grab = transfer_modal_grab(dialog, force=True)
+    try:
+        dialog.wait_window()
+    finally:
+        restore_grab()
     return chosen[0] if chosen else None
 
 
@@ -124,19 +197,19 @@ def _prompt_edit_password(parent: tk.Misc) -> bool:
     """Prompt for the admin password required before editing or saving uniform policy."""
     dialog = tk.Toplevel(parent)
     dialog.title("Xác thực quyền chỉnh sửa")
-    dialog.geometry("420x155")
     dialog.resizable(False, False)
     dialog.transient(parent)
-    dialog.grab_set()
     dialog.columnconfigure(0, weight=1)
 
-    ttk.Label(
+    prompt_lbl = ttk.Label(
         dialog,
         text="Nhập mật khẩu quản trị để chỉnh sửa bảng quy định đồng phục:",
-        wraplength=390,
-    ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
-    password_var = tk.StringVar()
-    entry = ttk.Entry(dialog, textvariable=password_var, show="*")
+        wraplength=410,
+        justify="left",
+    )
+    prompt_lbl.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+    password_var = tk.StringVar(master=dialog)
+    entry = ttk.Entry(dialog, textvariable=password_var, show="*", width=42)
     entry.grid(row=1, column=0, sticky="ew", padx=12, pady=6)
     entry.focus_set()
 
@@ -158,9 +231,24 @@ def _prompt_edit_password(parent: tk.Misc) -> bool:
     bar.grid(row=2, column=0, sticky="e", padx=12, pady=12)
     ttk.Button(bar, text="Hủy", command=cancel).pack(side="right")
     ttk.Button(bar, text="Mở khóa", command=confirm).pack(side="right", padx=(0, 8))
+    bind_dynamic_wraplength(dialog, (prompt_lbl,), padding=24, min_wrap=260)
     dialog.bind("<Return>", confirm)
     dialog.bind("<Escape>", cancel)
-    dialog.wait_window()
+    dialog.protocol("WM_DELETE_WINDOW", cancel)
+    place_window_in_work_area(
+        dialog,
+        440,
+        165,
+        parent=parent,
+        min_width=360,
+        min_height=150,
+        fit_content=True,
+    )
+    restore_grab = transfer_modal_grab(dialog, force=True)
+    try:
+        dialog.wait_window()
+    finally:
+        restore_grab()
     return verified[0]
 
 
@@ -228,28 +316,26 @@ def build_uniform_policy_editor(
 
     editor = tk.Toplevel(parent)
     editor.title(f"Quy định đồng phục & cốc xếp - FY{year}")
-    editor.geometry("1220x700")
-    editor.minsize(900, 520)
     editor.transient(parent)
+    enable_window_minmax_buttons(editor)
     editor.lift()
+    editor.focus_force()
 
     container = ttk.Frame(editor, padding=10)
     container.pack(fill="both", expand=True)
-    container.columnconfigure(0, weight=1)
-    container.rowconfigure(3, weight=1)
 
     header_bar = ttk.Frame(container)
-    header_bar.grid(row=0, column=0, sticky="ew")
+    header_bar.pack(side="top", fill="x")
     header_bar.columnconfigure(0, weight=1)
 
-    source_display = active_source if active_source else "(chưa có tệp)"
-    lan_display = f"\nLAN dùng chung FY{year}: {lan_target}" if lan_target else ""
-    path_var = tk.StringVar(
-        value=f"Nguồn đang nạp FY{year}: {source_display}{lan_display}"
-    )
-    ttk.Label(header_bar, textvariable=path_var, font=("Segoe UI", 9, "bold")).grid(
-        row=0, column=0, sticky="w"
-    )
+    def _format_path_text() -> str:
+        source_display = active_source if active_source else "(chưa có tệp)"
+        lan_display = f"\nLAN dùng chung FY{year}: {lan_target}" if lan_target else ""
+        return f"Nguồn đang nạp FY{year}: {source_display}{lan_display}"
+
+    path_var = tk.StringVar(master=editor, value=_format_path_text())
+    path_lbl = ttk.Label(header_bar, textvariable=path_var, font=("Segoe UI", 9, "bold"), justify="left", wraplength=820)
+    path_lbl.grid(row=0, column=0, sticky="ew")
     lock_frame = ttk.Frame(header_bar)
     lock_frame.grid(row=0, column=1, sticky="ne", padx=(12, 0))
     lock_status_lbl = ttk.Label(
@@ -260,6 +346,8 @@ def build_uniform_policy_editor(
     )
     lock_status_lbl.pack(side="left", padx=(0, 6))
 
+    refresh_path_wrap: Callable[[], None] = lambda: None
+
     def _ensure_unlocked() -> bool:
         nonlocal unlocked
         if unlocked:
@@ -269,39 +357,92 @@ def build_uniform_policy_editor(
         unlocked = True
         lock_status_lbl.configure(text="[Đã mở khóa chỉnh sửa]", foreground="#0F5132")
         unlock_btn.configure(text="Đã mở khóa", state="disabled")
+        refresh_path_wrap()
         return True
 
     unlock_btn = ttk.Button(lock_frame, text="Mở khóa sửa...", command=_ensure_unlocked)
     unlock_btn.pack(side="left")
 
-    summary_var = tk.StringVar()
-    ttk.Label(container, textvariable=summary_var, foreground="#334155").grid(
-        row=1, column=0, sticky="w", pady=(2, 6)
-    )
+    summary_var = tk.StringVar(master=editor)
+    summary_lbl = ttk.Label(container, textvariable=summary_var, foreground="#334155", justify="left", wraplength=960)
+    summary_lbl.pack(side="top", anchor="w", fill="x", pady=(4, 6))
 
     toolbar = ttk.Frame(container)
-    toolbar.grid(row=2, column=0, sticky="ew", pady=(0, 8))
+    toolbar.pack(side="top", fill="x", pady=(0, 8))
+    toolbar_row1 = ttk.Frame(toolbar)
+    toolbar_row1.pack(side="top", fill="x", pady=(0, 4))
+    toolbar_row2 = ttk.Frame(toolbar)
+    toolbar_row2.pack(side="top", fill="x")
 
-    filter_frame = ttk.Frame(toolbar)
+    filter_frame = ttk.Frame(toolbar_row1)
     filter_frame.pack(side="right")
     ttk.Label(filter_frame, text="Tìm CC/tên:").pack(side="left", padx=(0, 4))
-    search_var = tk.StringVar()
+    search_var = tk.StringVar(master=editor)
     search_entry = ttk.Entry(filter_frame, textvariable=search_var, width=22)
     search_entry.pack(side="left")
 
+    # Retain explicit references on the Toplevel so Python GC never clears displayed StringVars.
+    editor._path_var = path_var  # type: ignore[attr-defined]
+    editor._tk_vars = (path_var, summary_var, search_var)  # type: ignore[attr-defined]
+
+    # Pack bottom bar and hint before tree_frame so actions stay visible at reduced heights.
+    bottom = ttk.Frame(container)
+    bottom.pack(side="bottom", fill="x")
+
+    hint_text = (
+        f"Mặc định bảng mở ở chế độ chỉ xem; nhập mật khẩu quản trị khi bấm sửa/lưu. "
+        f"Bấm vào ô trong 18 cột đồng phục để bật/tắt 〇. Dùng 'Xuất lên LAN' để toàn bộ máy cùng tự động nhận bản FY{year} "
+        f"(ưu tiên LAN trước bản cục bộ {canonical_path}). Để ngừng áp dụng 1 mục hiện có, dùng 'Bỏ tick cả cột...'."
+    )
+    hint_lbl = ttk.Label(
+        container,
+        text=hint_text,
+        wraplength=960,
+        justify="left",
+        foreground="#475569",
+        font=("Segoe UI", 8),
+    )
+    hint_lbl.pack(side="bottom", anchor="w", fill="x", pady=(6, 8))
+
+    refresh_path_wrap = bind_dynamic_wraplength(
+        header_bar,
+        (path_lbl,),
+        padding=16,
+        min_wrap=260,
+        extra_padding_fn=lock_frame.winfo_reqwidth,
+    )
+    bind_dynamic_wraplength(container, (summary_lbl, hint_lbl), padding=24, min_wrap=320)
+
     tree_frame = ttk.Frame(container)
-    tree_frame.grid(row=3, column=0, sticky="nsew")
+    tree_frame.pack(side="top", fill="both", expand=True)
     tree_frame.columnconfigure(0, weight=1)
     tree_frame.rowconfigure(0, weight=1)
 
+    style: ttk.Style | None = None
+    try:
+        style = ttk.Style(editor)
+        style.configure("UniformPolicy.Treeview.Heading", padding=(6, 4))
+    except tk.TclError:
+        style = None
+    heading_font = _resolve_heading_font(style)
+
     column_ids = [col[0] for col in _FIXED_COLUMNS] + [spec.key for spec in _ITEM_SPECS]
-    tree = ttk.Treeview(tree_frame, columns=column_ids, show="headings", selectmode="extended")
+    tree = ttk.Treeview(
+        tree_frame,
+        columns=column_ids,
+        show="headings",
+        selectmode="extended",
+        style="UniformPolicy.Treeview",
+    )
     for col_id, heading, width, anchor in _FIXED_COLUMNS:
+        col_width = _measure_heading_width(heading_font, heading, min_width=width, pad=18)
         tree.heading(col_id, text=heading)
-        tree.column(col_id, width=width, minwidth=44, anchor=anchor, stretch=(col_id == "name_jp"))
+        tree.column(col_id, width=col_width, minwidth=44, anchor=anchor, stretch=False)
     for spec in _ITEM_SPECS:
-        tree.heading(spec.key, text=spec.header)
-        tree.column(spec.key, width=82, minwidth=64, anchor="center", stretch=False)
+        display_heading = _ITEM_DISPLAY_LABELS.get(spec.key, spec.header)
+        col_width = _measure_heading_width(heading_font, display_heading, min_width=68, pad=20)
+        tree.heading(spec.key, text=display_heading, anchor="center")
+        tree.column(spec.key, width=col_width, minwidth=64, anchor="center", stretch=False)
 
     y_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
     x_scroll = ttk.Scrollbar(tree_frame, orient="horizontal", command=tree.xview)
@@ -598,25 +739,36 @@ def build_uniform_policy_editor(
         ("Kế thừa năm trước", inherit_previous),
         ("Nạp từ Excel...", import_from_excel),
         ("Đồng bộ FORM", sync_from_form),
+    ):
+        ttk.Button(toolbar_row1, text=text, command=_guarded(command)).pack(side="left", padx=(0, 6))
+
+    for text, command in (
         ("Thêm phòng", add_room),
         ("Sao chép dấu 〇...", copy_marks_from_room),
         ("Xóa phòng", delete_selected_rooms),
         ("Gỡ ngoài FORM", remove_outside_form_rooms),
         ("Bỏ tick cả cột...", clear_entire_column),
     ):
-        ttk.Button(toolbar, text=text, command=_guarded(command)).pack(side="left", padx=(0, 6))
+        ttk.Button(toolbar_row2, text=text, command=_guarded(command)).pack(side="left", padx=(0, 6))
 
-    hint_text = (
-        f"Mặc định bảng mở ở chế độ chỉ xem; nhập mật khẩu quản trị khi bấm sửa/lưu. "
-        f"Bấm vào ô trong 18 cột đồng phục để bật/tắt 〇. Dùng 'Xuất lên LAN' để toàn bộ máy cùng tự động nhận bản FY{year} "
-        f"(ưu tiên LAN trước bản cục bộ {canonical_path}). Để ngừng áp dụng 1 mục hiện có, dùng 'Bỏ tick cả cột...'."
-    )
-    ttk.Label(container, text=hint_text, wraplength=1180, foreground="#475569", font=("Segoe UI", 8)).grid(
-        row=4, column=0, sticky="w", pady=(6, 8)
-    )
+    restore_grab: Callable[[], None] = lambda: None
 
-    bottom = ttk.Frame(container)
-    bottom.grid(row=5, column=0, sticky="ew")
+    def request_close() -> None:
+        if dirty:
+            discard = messagebox.askyesno(
+                "Thay đổi chưa lưu",
+                "Bạn có thay đổi chưa lưu trong bảng quy định đồng phục.\n"
+                "Bạn có chắc muốn đóng mà không lưu không?",
+                parent=editor,
+            )
+            if not discard:
+                return
+        restore_grab()
+        if editor.winfo_exists():
+            editor.destroy()
+
+    editor._request_close = request_close  # type: ignore[attr-defined]
+    editor.protocol("WM_DELETE_WINDOW", request_close)
 
     def open_in_excel() -> None:
         target_to_open = ""
@@ -638,7 +790,7 @@ def build_uniform_policy_editor(
             messagebox.showerror("Không mở được tệp", str(exc), parent=editor)
 
     def delete_year_policy() -> None:
-        nonlocal existing_table, dirty, modified_ccs
+        nonlocal active_source, existing_table, dirty, modified_ccs
         if not _ensure_unlocked():
             return
         if not os.path.isfile(canonical_path):
@@ -651,11 +803,16 @@ def build_uniform_policy_editor(
             parent=editor,
         ):
             return
+        canonical_norm = os.path.normcase(os.path.realpath(canonical_path))
+        active_norm = os.path.normcase(os.path.realpath(active_source)) if active_source else ""
         try:
             os.remove(canonical_path)
         except OSError as exc:
             messagebox.showerror("Không xóa được tệp", str(exc), parent=editor)
             return
+        if active_norm and active_norm == canonical_norm:
+            active_source = ""
+        path_var.set(_format_path_text())
         existing_table = None
         modified_ccs.clear()
         dirty = False
@@ -724,6 +881,7 @@ def build_uniform_policy_editor(
             f"Đã lưu {len(payload.rows)} phòng cho FY{year} tại:\n{saved_path}{share_hint}",
             parent=editor,
         )
+        restore_grab()
         editor.destroy()
 
     def publish_to_lan_and_close() -> None:
@@ -766,11 +924,12 @@ def build_uniform_policy_editor(
             f"Đã xuất {len(payload.rows)} phòng cho FY{year} tới:\n{published_path}",
             parent=editor,
         )
+        restore_grab()
         editor.destroy()
 
     ttk.Button(bottom, text="Mở bằng Excel", command=open_in_excel).pack(side="left", padx=(0, 6))
     ttk.Button(bottom, text=f"Xóa bản cục bộ FY{year}", command=delete_year_policy).pack(side="left")
-    ttk.Button(bottom, text="Hủy", command=editor.destroy).pack(side="right")
+    ttk.Button(bottom, text="Hủy", command=request_close).pack(side="right")
     publish_btn = ttk.Button(
         bottom,
         text="Xuất lên LAN",
@@ -790,6 +949,8 @@ def build_uniform_policy_editor(
     tree.bind("<Button-1>", _on_tree_click)
     search_var.trace_add("write", lambda *_args: _refresh_tree())
     _refresh_tree()
+    place_window_in_work_area(editor, 1220, 680, parent=parent, min_width=860, min_height=460)
+    restore_grab = transfer_modal_grab(editor, force=False)
 
     if load_error:
         messagebox.showwarning(

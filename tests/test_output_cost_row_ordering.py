@@ -379,9 +379,24 @@ def test_tkinter_cost_row_ordering_dialog_scrollbars_see_multi_move_drag_and_res
 
     wb_path = _make_styled_source_order_workbook(tmp_path / f"MP_CC_{CC_CODE}.xlsx")
     infos = []
-    monkeypatch.setattr(universal_app.messagebox, "showinfo", lambda title, msg: infos.append((title, msg)))
-    monkeypatch.setattr(universal_app.messagebox, "showerror", lambda title, msg: (_ for _ in ()).throw(AssertionError(msg)))
-    monkeypatch.setattr(universal_app.messagebox, "askyesno", lambda _t, _m: True)
+    def _require_dialog_parent(parent):
+        assert isinstance(parent, tk.Toplevel)
+
+    monkeypatch.setattr(
+        universal_app.messagebox,
+        "showinfo",
+        lambda title, msg, *, parent: (_require_dialog_parent(parent), infos.append((title, msg)))[1],
+    )
+    monkeypatch.setattr(
+        universal_app.messagebox,
+        "showerror",
+        lambda title, msg, *, parent=None: (_ for _ in ()).throw(AssertionError(msg)),
+    )
+    monkeypatch.setattr(
+        universal_app.messagebox,
+        "askyesno",
+        lambda _t, _m, *, parent: (_require_dialog_parent(parent), True)[1],
+    )
 
     app = object.__new__(universal_app.MPManagerApp)
     app.root = root

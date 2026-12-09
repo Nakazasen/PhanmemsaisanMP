@@ -10,6 +10,11 @@ from src.services.i18n import (
     register_language_listener,
     unregister_language_listener,
 )
+from src.ui.window_layout import (
+    bind_dynamic_wraplength,
+    enable_window_minmax_buttons,
+    place_window_in_work_area,
+)
 
 class VarianceTab(ttk.Frame):
     def __init__(self, parent, *args, **kwargs):
@@ -40,6 +45,7 @@ class VarianceTab(ttk.Frame):
                 return False
             chart_window.deiconify()
             chart_window.transient(self._dialog_parent())
+            enable_window_minmax_buttons(chart_window)
             chart_window.lift()
             chart_window.focus_force()
             return True
@@ -57,23 +63,28 @@ class VarianceTab(ttk.Frame):
         # Setup control frame
         self.control_frame = ttk.LabelFrame(self, text=t("variance_settings_frame"))
         self.control_frame.pack(fill="x", padx=10, pady=5)
+        self.control_frame.columnconfigure(1, weight=1)
 
         # File selectors
         self.lbl_base_file = ttk.Label(self.control_frame, text=t("prev_year_file_label"))
         self.lbl_base_file.grid(row=0, column=0, sticky="e", padx=5, pady=5)
-        ttk.Entry(self.control_frame, textvariable=self.base_file, width=60).grid(row=0, column=1, padx=5, pady=5)
+        ttk.Entry(self.control_frame, textvariable=self.base_file, width=40).grid(
+            row=0, column=1, sticky="ew", padx=5, pady=5
+        )
         self.btn_base_file = ttk.Button(self.control_frame, text=t("choose_file_btn"), command=lambda: self._select_file(self.base_file))
         self.btn_base_file.grid(row=0, column=2, padx=5, pady=5)
 
         self.lbl_curr_file = ttk.Label(self.control_frame, text=t("curr_year_file_label"))
         self.lbl_curr_file.grid(row=1, column=0, sticky="e", padx=5, pady=5)
-        ttk.Entry(self.control_frame, textvariable=self.curr_file, width=60).grid(row=1, column=1, padx=5, pady=5)
+        ttk.Entry(self.control_frame, textvariable=self.curr_file, width=40).grid(
+            row=1, column=1, sticky="ew", padx=5, pady=5
+        )
         self.btn_curr_file = ttk.Button(self.control_frame, text=t("choose_file_btn"), command=lambda: self._select_file(self.curr_file))
         self.btn_curr_file.grid(row=1, column=2, padx=5, pady=5)
 
-        # Thresholds
+        # Split threshold inputs and action buttons across two rows so minsize=800 fits all locales.
         thresh_frame = ttk.Frame(self.control_frame)
-        thresh_frame.grid(row=2, column=0, columnspan=3, sticky="w", padx=5, pady=5)
+        thresh_frame.grid(row=2, column=0, columnspan=3, sticky="ew", padx=5, pady=(4, 2))
         self.lbl_thresh = ttk.Label(thresh_frame, text=t("alert_threshold_label"))
         self.lbl_thresh.pack(side="left")
         ttk.Entry(thresh_frame, textvariable=self.threshold_pct, width=6).pack(side="left", padx=5)
@@ -82,18 +93,23 @@ class VarianceTab(ttk.Frame):
         ttk.Entry(thresh_frame, textvariable=self.threshold_abs, width=15).pack(side="left", padx=5)
         self.lbl_vnd = ttk.Label(thresh_frame, text=t("vnd_unit"))
         self.lbl_vnd.pack(side="left")
-        self.btn_compare = ttk.Button(thresh_frame, text=t("run_compare_btn"), command=self._run_comparison, style="Accent.TButton")
-        self.btn_compare.pack(side="left", padx=20)
-        self.btn_export = ttk.Button(thresh_frame, text=t("export_excel_btn"), command=self._export_excel)
-        self.btn_export.pack(side="left", padx=5)
-        self.btn_chart = ttk.Button(thresh_frame, text=t("variance_chart_btn"), command=self._show_variance_chart)
-        self.btn_chart.pack(side="left", padx=5)
-        self.btn_batch = ttk.Button(thresh_frame, text=t("batch_compare_btn"), command=self._run_batch_comparison)
-        self.btn_batch.pack(side="left", padx=5)
+
+        action_frame = ttk.Frame(self.control_frame)
+        action_frame.grid(row=3, column=0, columnspan=3, sticky="w", padx=5, pady=(2, 6))
+        self.btn_compare = ttk.Button(action_frame, text=t("run_compare_btn"), command=self._run_comparison, style="Primary.TButton")
+        self.btn_compare.pack(side="left", padx=(0, 8))
+        self.btn_export = ttk.Button(action_frame, text=t("export_excel_btn"), command=self._export_excel)
+        self.btn_export.pack(side="left", padx=(0, 6))
+        self.btn_chart = ttk.Button(action_frame, text=t("variance_chart_btn"), command=self._show_variance_chart)
+        self.btn_chart.pack(side="left", padx=(0, 6))
+        self.btn_batch = ttk.Button(action_frame, text=t("batch_compare_btn"), command=self._run_batch_comparison)
+        self.btn_batch.pack(side="left")
 
         # Data Grid
         self.data_frame = ttk.Frame(self)
         self.data_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        self.data_frame.rowconfigure(0, weight=1)
+        self.data_frame.columnconfigure(0, weight=1)
 
         columns = ("Account", "Name", "Base", "Current", "Diff", "Pct", "Status")
         self.tree = ttk.Treeview(self.data_frame, columns=columns, show="headings")
@@ -105,18 +121,20 @@ class VarianceTab(ttk.Frame):
         self.tree.heading("Pct", text=t("col_pct_diff"))
         self.tree.heading("Status", text=t("col_status"))
 
-        self.tree.column("Account", width=100)
-        self.tree.column("Name", width=250)
-        self.tree.column("Base", width=120, anchor="e")
-        self.tree.column("Current", width=120, anchor="e")
-        self.tree.column("Diff", width=120, anchor="e")
-        self.tree.column("Pct", width=100, anchor="e")
-        self.tree.column("Status", width=120)
+        self.tree.column("Account", width=100, minwidth=70, stretch=False)
+        self.tree.column("Name", width=250, minwidth=140, stretch=False)
+        self.tree.column("Base", width=120, minwidth=80, anchor="e", stretch=False)
+        self.tree.column("Current", width=120, minwidth=80, anchor="e", stretch=False)
+        self.tree.column("Diff", width=120, minwidth=80, anchor="e", stretch=False)
+        self.tree.column("Pct", width=100, minwidth=70, anchor="e", stretch=False)
+        self.tree.column("Status", width=120, minwidth=80, stretch=False)
 
         vsb = ttk.Scrollbar(self.data_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
+        hsb = ttk.Scrollbar(self.data_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
 
         # Tags for colors
         self.tree.tag_configure("alert_increase", background="#ffcccc") # Light red
@@ -311,10 +329,11 @@ class VarianceTab(ttk.Frame):
             messagebox.showerror(t("variance_compare_err_title"), str(exc), parent=self._dialog_parent())
             return
 
-        chart_window = tk.Toplevel(self._dialog_parent())
+        parent_win = self._dialog_parent()
+        chart_window = tk.Toplevel(parent_win)
         chart_window.title(t("variance_chart_title"))
-        chart_window.geometry("1060x620")
-        chart_window.transient(self._dialog_parent())
+        chart_window.transient(parent_win)
+        enable_window_minmax_buttons(chart_window)
         chart_window.lift()
         chart_window.focus_force()
         self._chart_window = chart_window
@@ -366,10 +385,21 @@ class VarianceTab(ttk.Frame):
             )
         figure.subplots_adjust(left=0.36, right=0.96, top=0.90, bottom=0.17)
 
+        note_lbl = ttk.Label(chart_window, text=t("variance_chart_source_note"), justify="left", wraplength=980)
+        note_lbl.pack(side="bottom", anchor="w", fill="x", padx=10, pady=(0, 8))
+        bind_dynamic_wraplength(chart_window, (note_lbl,), padding=24, min_wrap=260)
+
         canvas = FigureCanvasTkAgg(figure, master=chart_window)
         canvas.draw()
-        canvas.get_tk_widget().pack(fill="both", expand=True, padx=8, pady=8)
-        ttk.Label(chart_window, text=t("variance_chart_source_note")).pack(anchor="w", padx=10, pady=(0, 8))
+        canvas.get_tk_widget().pack(side="top", fill="both", expand=True, padx=8, pady=8)
+        place_window_in_work_area(
+            chart_window,
+            1060,
+            620,
+            parent=parent_win,
+            min_width=640,
+            min_height=420,
+        )
 
     def _run_batch_comparison(self):
         try:

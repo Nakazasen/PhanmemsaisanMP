@@ -848,15 +848,18 @@ class OperationsBusinessChatDialog:
     def _build(self) -> None:
         import tkinter as tk
         from tkinter import ttk
+        from src.ui.window_layout import (
+            bind_dynamic_wraplength,
+            bind_mousewheel_to_canvas,
+            place_window_in_work_area,
+        )
 
         self.window = tk.Toplevel(self.parent)
         self.window.title(translate_for_language("operations_business_chat_title", self.language))
-        self.window.geometry("780x620")
-        self.window.minsize(640, 500)
         self.window.configure(bg="#f8fafc")
-        # Không dùng transient() hay grab_set() vì chúng can thiệp vào
-        # cách Windows chuyển tiếp WM_CHAR/WM_IME_CHAR của Unikey/EVKey,
-        # gây lỗi nuốt dấu tiếng Việt trên cửa sổ Toplevel.
+        self._message_labels: list[Any] = []
+        # Keep transient() and grab_set() disabled so Unikey/EVKey IME input
+        # continues forwarding WM_CHAR/WM_IME_CHAR reliably to this Toplevel.
         self.window.lift()
         self.window.focus_force()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
@@ -864,39 +867,42 @@ class OperationsBusinessChatDialog:
 
         apply_modern_window_style(self.window)
 
-        # 1. Header cao cấp Light Fluent
-        header = tk.Frame(self.window, bg="#ffffff", height=78)
-        header.pack(fill="x")
-        header.pack_propagate(False)
+        # 1. Two-row Light Fluent header so controls never overflow at minsize=640 across locales.
+        header = tk.Frame(self.window, bg="#ffffff", padx=18, pady=10)
+        header.pack(side="top", fill="x")
 
-        badge_frame = tk.Frame(header, bg="#e0f2fe", padx=8, pady=4)
-        badge_frame.pack(side="left", padx=(20, 14), pady=16)
-        tk.Label(badge_frame, text="✦", bg="#e0f2fe", fg="#0284c7", font=("Segoe UI", 18, "bold")).pack()
+        header_top = tk.Frame(header, bg="#ffffff")
+        header_top.pack(fill="x")
 
-        title_block = tk.Frame(header, bg="#ffffff")
-        title_block.pack(side="left", pady=14)
-        tk.Label(
+        badge_frame = tk.Frame(header_top, bg="#e0f2fe", padx=8, pady=4)
+        badge_frame.pack(side="left", padx=(0, 12))
+        tk.Label(badge_frame, text="✦", bg="#e0f2fe", fg="#0284c7", font=("Segoe UI", 16, "bold")).pack()
+
+        title_block = tk.Frame(header_top, bg="#ffffff")
+        title_block.pack(side="left", fill="x", expand=True)
+        chat_title_lbl = tk.Label(
             title_block,
             text=translate_for_language("operations_business_chat_title", self.language),
             bg="#ffffff", fg="#0f172a", font=("Segoe UI", 13, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
+            justify="left",
+            wraplength=520,
+        )
+        chat_title_lbl.pack(anchor="w")
+        chat_sub_lbl = tk.Label(
             title_block,
             text=translate_for_language("operations_business_chat_subtitle", self.language),
             bg="#ffffff", fg="#64748b", font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(2, 0))
-
-        # Nút Cập nhật kiến thức AI theo năm tài chính
-        btn_fy_update = ttk.Button(
-            header,
-            text="✨ " + translate_for_language("fy_knowledge_update_btn", self.language),
-            command=self._open_fy_knowledge_update,
+            justify="left",
+            wraplength=520,
         )
-        btn_fy_update.pack(side="right", padx=(8, 20), pady=20)
+        chat_sub_lbl.pack(anchor="w", pady=(2, 0))
+        bind_dynamic_wraplength(title_block, (chat_title_lbl, chat_sub_lbl), padding=8, min_wrap=220)
 
-        # Bộ chọn nguồn AI chuyển đổi song song (C-Agent / Gemini Web)
-        provider_frame = tk.Frame(header, bg="#ffffff")
-        provider_frame.pack(side="right", padx=(0, 10), pady=20)
+        header_controls = tk.Frame(header, bg="#ffffff")
+        header_controls.pack(fill="x", pady=(8, 0))
+
+        provider_frame = tk.Frame(header_controls, bg="#ffffff")
+        provider_frame.pack(side="left")
 
         tk.Label(
             provider_frame,
@@ -907,7 +913,7 @@ class OperationsBusinessChatDialog:
         ).pack(side="left", padx=(0, 6))
 
         init_val = self._provider_cagent_label if self.ai_provider == "cagent" else self._provider_gemini_label
-        self.provider_var = tk.StringVar(value=init_val)
+        self.provider_var = tk.StringVar(master=self.window, value=init_val)
         self.provider_combo = ttk.Combobox(
             provider_frame,
             textvariable=self.provider_var,
@@ -919,16 +925,25 @@ class OperationsBusinessChatDialog:
         self.provider_combo.pack(side="left")
         self.provider_combo.bind("<<ComboboxSelected>>", self._on_provider_selected)
 
-        # Đường viền phân cách dưới header
-        border_line = tk.Frame(self.window, bg="#e2e8f0", height=1)
-        border_line.pack(fill="x")
+        btn_fy_update = ttk.Button(
+            header_controls,
+            text="✨ " + translate_for_language("fy_knowledge_update_btn", self.language),
+            command=self._open_fy_knowledge_update,
+        )
+        btn_fy_update.pack(side="right", padx=(8, 0))
 
-        # 2. Vùng thân hộp thoại (Chat Thread Stream)
+        border_line = tk.Frame(self.window, bg="#e2e8f0", height=1)
+        border_line.pack(side="top", fill="x")
+
+        # 2. Dialog body with pinned bottom_dock packed before thread_shell.
         body = tk.Frame(self.window, bg="#f8fafc")
-        body.pack(fill="both", expand=True, padx=20, pady=(16, 16))
+        body.pack(side="top", fill="both", expand=True, padx=18, pady=(12, 12))
+
+        bottom_dock = tk.Frame(body, bg="#f8fafc")
+        bottom_dock.pack(side="bottom", fill="x", pady=(6, 0))
 
         thread_shell = tk.Frame(body, bg="#f8fafc")
-        thread_shell.pack(fill="both", expand=True)
+        thread_shell.pack(side="top", fill="both", expand=True)
 
         self.message_canvas = tk.Canvas(
             thread_shell, bg="#f8fafc", highlightthickness=0, bd=0,
@@ -943,22 +958,28 @@ class OperationsBusinessChatDialog:
             "<Configure>",
             lambda _event: self.message_canvas.configure(scrollregion=self.message_canvas.bbox("all")),
         )
-        self.message_canvas.bind(
-            "<Configure>",
-            lambda event: self.message_canvas.itemconfigure(self._message_canvas_window, width=event.width),
-        )
+
+        def _on_canvas_configure(event: Any) -> None:
+            self.message_canvas.itemconfigure(self._message_canvas_window, width=event.width)
+            wrap = self._compute_bubble_wraplength(event.width)
+            alive: list[Any] = []
+            for label in self._message_labels:
+                try:
+                    if not label.winfo_exists():
+                        continue
+                    alive.append(label)
+                    current = int(float(label.cget("wraplength") or 0))
+                    if abs(current - wrap) >= 2:
+                        label.configure(wraplength=wrap)
+                except Exception:
+                    pass
+            self._message_labels = alive
+
+        self.message_canvas.bind("<Configure>", _on_canvas_configure)
         self.message_canvas.configure(yscrollcommand=thread_scroll.set)
         self.message_canvas.pack(side="left", fill="both", expand=True)
         thread_scroll.pack(side="right", fill="y")
-
-        def _on_mousewheel(event: Any) -> None:
-            try:
-                self.message_canvas.yview_scroll(-int(event.delta / 120), "units")
-            except Exception:
-                pass
-
-        self.message_canvas.bind("<MouseWheel>", _on_mousewheel, add="+")
-        self.messages.bind("<MouseWheel>", _on_mousewheel, add="+")
+        bind_mousewheel_to_canvas(self.window, self.message_canvas)
 
         # Tin nhắn chào mừng ban đầu
         self._add_message(
@@ -967,7 +988,7 @@ class OperationsBusinessChatDialog:
             assistant=True,
         )
 
-        # 3. Gợi ý câu hỏi nhanh (Pill Chips)
+        # 3. Quick starter prompt chips arranged in a 2x2 grid to avoid horizontal overflow.
         starter_frame = tk.Frame(self.messages, bg="#f8fafc")
         starter_frame.pack(fill="x", pady=(12, 10), anchor="w")
 
@@ -978,7 +999,9 @@ class OperationsBusinessChatDialog:
         ).pack(anchor="w", pady=(0, 6))
 
         starter_row = tk.Frame(starter_frame, bg="#f8fafc")
-        starter_row.pack(anchor="w")
+        starter_row.pack(fill="x", anchor="w")
+        starter_row.columnconfigure(0, weight=1, uniform="starter")
+        starter_row.columnconfigure(1, weight=1, uniform="starter")
 
         if self.language == "ja":
             prompts = (
@@ -1003,27 +1026,46 @@ class OperationsBusinessChatDialog:
             )
 
         self.suggestion_buttons: list[Any] = []
-        for label_text, prompt_val in prompts:
+        for idx, (label_text, prompt_val) in enumerate(prompts):
             chip_btn = tk.Button(
                 starter_row,
                 text=label_text,
                 command=lambda value=prompt_val: self._use_suggestion(value),
                 bg="#ffffff", fg="#0369a1", activebackground="#f0f9ff",
                 activeforeground="#0284c7", bd=1, relief="solid",
-                highlightthickness=0, padx=12, pady=5,
+                highlightthickness=0, padx=10, pady=5,
+                anchor="w", justify="left", wraplength=260,
                 font=("Segoe UI", 9), cursor="hand2",
             )
             chip_btn.configure(highlightbackground="#cbd5e1")
-            chip_btn.pack(side="left", padx=(0, 8), pady=2)
+            chip_btn.grid(
+                row=idx // 2,
+                column=idx % 2,
+                sticky="nsew",
+                padx=(0 if idx % 2 == 0 else 8, 0),
+                pady=(0, 6),
+            )
             self.suggestion_buttons.append(chip_btn)
 
-        # 4. Trạng thái phản hồi & Nhãn gợi ý nhập liệu
-        status_row = tk.Frame(body, bg="#f8fafc")
+        def _update_chip_wrap(event: Any) -> None:
+            if getattr(event, "widget", None) is not starter_row or event.width <= 1:
+                return
+            chip_wrap = max(140, (event.width // 2) - 32)
+            for btn in self.suggestion_buttons:
+                try:
+                    if btn.winfo_exists() and abs(int(float(btn.cget("wraplength") or 0)) - chip_wrap) >= 2:
+                        btn.configure(wraplength=chip_wrap)
+                except Exception:
+                    pass
+
+        starter_row.bind("<Configure>", _update_chip_wrap, add="+")
+
+        # 4. Status row & jump-to-bottom button
+        status_row = tk.Frame(bottom_dock, bg="#f8fafc")
         status_row.pack(fill="x", pady=(2, 4))
         self.status = tk.Label(status_row, text="", bg="#f8fafc", fg="#2563eb", font=("Segoe UI", 9, "italic"))
         self.status.pack(side="left")
 
-        # Nút bấm cuộn nhanh xuống tin nhắn mới nhất
         scroll_btn_text = f"⬇ {translate_for_language('operations_business_chat_scroll_bottom', self.language)}"
         self.scroll_bottom_btn = tk.Button(
             status_row,
@@ -1053,9 +1095,9 @@ class OperationsBusinessChatDialog:
         )
         self.prompt_label.pack(side="right")
 
-        # 5. Thanh xem trước ảnh đính kèm (Clipboard Image Preview Bar)
+        # 5. Clipboard Image Preview Bar (same parent as self.composer so pack(before=self.composer) stays valid)
         self.image_preview_bar = tk.Frame(
-            body, bg="#e0f2fe", padx=10, pady=6, highlightbackground="#bae6fd", highlightthickness=1
+            bottom_dock, bg="#e0f2fe", padx=10, pady=6, highlightbackground="#bae6fd", highlightthickness=1
         )
         self.image_thumbnail_lbl = tk.Label(self.image_preview_bar, bg="#e0f2fe")
         self.image_thumbnail_lbl.pack(side="left", padx=(0, 8))
@@ -1080,12 +1122,11 @@ class OperationsBusinessChatDialog:
             cursor="hand2",
         ).pack(side="right", padx=(4, 0))
 
-        # 6. Khung soạn thảo nổi bật (Floating Composer Card)
-        self.composer = ttk.Frame(body)
+        # 6. Composer Card
+        self.composer = ttk.Frame(bottom_dock)
         self.composer.pack(fill="x")
 
-        # Ô nhập liệu trực tiếp - Sử dụng ttk.Entry chuẩn Windows với StringVar
-        self.question_var = tk.StringVar()
+        self.question_var = tk.StringVar(master=self.window)
         self.question = ttk.Entry(
             self.composer,
             textvariable=self.question_var,
@@ -1102,7 +1143,6 @@ class OperationsBusinessChatDialog:
         self.window.bind("<Control-v>", self._handle_paste, add="+")
         self.window.bind("<Control-V>", self._handle_paste, add="+")
 
-        # Nút gửi câu hỏi
         send_btn_text = f"➤  {translate_for_language('operations_business_chat_send', self.language)}"
         self.send_button = ttk.Button(
             self.composer,
@@ -1112,19 +1152,8 @@ class OperationsBusinessChatDialog:
         )
         self.send_button.pack(side="right", fill="y", pady=6)
 
-        hints_row = tk.Frame(body, bg="#f8fafc")
+        hints_row = tk.Frame(bottom_dock, bg="#f8fafc")
         hints_row.pack(fill="x", pady=(2, 0))
-
-        self.gemini_disclosure_label = tk.Label(
-            hints_row,
-            text=translate_for_language("operations_business_chat_gemini_disclosure", self.language),
-            bg="#f8fafc",
-            fg="#64748b",
-            font=("Segoe UI", 8),
-            wraplength=420,
-            justify="left",
-        )
-        self.gemini_disclosure_label.pack(side="left")
 
         self.paste_hint_label = tk.Label(
             hints_row,
@@ -1134,11 +1163,29 @@ class OperationsBusinessChatDialog:
             font=("Segoe UI", 8),
             justify="right",
         )
-        self.paste_hint_label.pack(side="right")
+        self.paste_hint_label.pack(side="right", padx=(8, 0))
 
-        # 7. Nút chuyển nhanh sang Lịch sử lần chạy
-        footer_row = tk.Frame(body, bg="#f8fafc")
-        footer_row.pack(fill="x", pady=(8, 0))
+        self.gemini_disclosure_label = tk.Label(
+            hints_row,
+            text=translate_for_language("operations_business_chat_gemini_disclosure", self.language),
+            bg="#f8fafc",
+            fg="#64748b",
+            font=("Segoe UI", 8),
+            wraplength=400,
+            justify="left",
+        )
+        self.gemini_disclosure_label.pack(side="left", fill="x", expand=True)
+        bind_dynamic_wraplength(
+            hints_row,
+            (self.gemini_disclosure_label,),
+            padding=16,
+            min_wrap=180,
+            extra_padding_fn=self.paste_hint_label.winfo_reqwidth,
+        )
+
+        # 7. Run history shortcut
+        footer_row = tk.Frame(bottom_dock, bg="#f8fafc")
+        footer_row.pack(fill="x", pady=(6, 0))
 
         tk.Button(
             footer_row,
@@ -1153,6 +1200,14 @@ class OperationsBusinessChatDialog:
             cursor="hand2",
         ).pack(side="left")
 
+        place_window_in_work_area(
+            self.window,
+            780,
+            620,
+            parent=self.parent,
+            min_width=640,
+            min_height=460,
+        )
         self.question.focus_set()
         self.window.after(100, self.scroll_to_bottom)
 
@@ -1225,6 +1280,17 @@ class OperationsBusinessChatDialog:
             pass
         return "break"
 
+    def _compute_bubble_wraplength(self, canvas_width: int | None = None) -> int:
+        width = canvas_width
+        if not width or width <= 1:
+            try:
+                width = int(self.message_canvas.winfo_width())
+            except Exception:
+                width = 0
+        if not width or width <= 1:
+            width = 700
+        return max(240, int(width) - 132)
+
     def _add_message(self, sender: str, message: str, *, assistant: bool, attached_image: Any = None) -> Any:
         import tkinter as tk
 
@@ -1287,10 +1353,13 @@ class OperationsBusinessChatDialog:
             bg=bubble_bg,
             fg=text_fg,
             justify="left",
-            wraplength=580,
+            wraplength=self._compute_bubble_wraplength(),
             font=("Segoe UI", 10),
         )
         text_widget.pack(anchor="w", padx=14, pady=(0, 11))
+        if not hasattr(self, "_message_labels"):
+            self._message_labels = []
+        self._message_labels.append(text_widget)
 
         if copy_btn is not None:
             copy_btn.configure(
@@ -1976,19 +2045,28 @@ class OperationsAssistantDialog:
         """Xây dựng giao diện qua Tkinter Toplevel tiêu chuẩn."""
         import tkinter as tk
         from tkinter import ttk
+        from src.ui.window_layout import (
+            bind_dynamic_wraplength,
+            bind_mousewheel_to_canvas,
+            place_window_in_work_area,
+        )
 
         self.window = tk.Toplevel(self.parent)
         self.window.title(self.window_title)
-        self.window.geometry("820x720")
-        self.window.minsize(680, 560)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Destroy>", self._on_window_destroyed)
 
         apply_modern_window_style(self.window)
 
-        # Create Canvas with Scrollbar for scrollable content
-        canvas = tk.Canvas(self.window, borderwidth=0, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(self.window, orient="vertical", command=canvas.yview)
+        # Pin footer actions outside the scroll canvas so Close / Details remain reachable.
+        footer_host = ttk.Frame(self.window, padding=(16, 8, 16, 12))
+        footer_host.pack(side="bottom", fill="x")
+
+        body_shell = ttk.Frame(self.window)
+        body_shell.pack(side="top", fill="both", expand=True)
+
+        canvas = tk.Canvas(body_shell, borderwidth=0, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body_shell, orient="vertical", command=canvas.yview)
         scrollable_frame = ttk.Frame(canvas, padding=16)
 
         scrollable_frame.bind(
@@ -2001,8 +2079,10 @@ class OperationsAssistantDialog:
 
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
+        bind_mousewheel_to_canvas(self.window, canvas)
 
         main_frame = scrollable_frame
+        self._wrap_labels: list[Any] = []
 
         # Banner cảnh báo chỉ đọc
         notice_lbl = ttk.Label(
@@ -2013,6 +2093,7 @@ class OperationsAssistantDialog:
             foreground="#555555",
         )
         notice_lbl.pack(fill="x", pady=(0, 10))
+        self._wrap_labels.append(notice_lbl)
 
         # Khung phạm vi (Scope)
         scope_frame = ttk.LabelFrame(
@@ -2042,7 +2123,17 @@ class OperationsAssistantDialog:
             wraplength=760,
         )
         case_title.pack(anchor="w", pady=(5, 10))
-        self._build_chat_panel(main_frame, ttk)
+        self._wrap_labels.append(case_title)
+        self._build_chat_panel(main_frame, ttk, footer_parent=footer_host)
+        bind_dynamic_wraplength(canvas, self._wrap_labels, padding=64, min_wrap=260)
+        place_window_in_work_area(
+            self.window,
+            820,
+            680,
+            parent=self.parent,
+            min_width=640,
+            min_height=440,
+        )
         return
 
         # The AI action is the primary reason many users open this dialog, so
@@ -2173,8 +2264,9 @@ class OperationsAssistantDialog:
         close_btn = ttk.Button(footer_frame, text=self.close_btn_text, command=self.close)
         close_btn.pack(side="right")
 
-    def _build_chat_panel(self, main_frame: Any, ttk: Any) -> None:
+    def _build_chat_panel(self, main_frame: Any, ttk: Any, *, footer_parent: Any = None) -> None:
         """Build the operator-first view: answer first, local evidence on demand."""
+        wrap_labels = getattr(self, "_wrap_labels", None)
         chat_frame = ttk.LabelFrame(
             main_frame,
             text=self.section_headers["ai_advisory"],
@@ -2196,6 +2288,8 @@ class OperationsAssistantDialog:
             font=("Segoe UI", 10),
         )
         self._ai_result_widget.pack(anchor="w", fill="x")
+        if wrap_labels is not None:
+            wrap_labels.append(self._ai_result_widget)
 
         # No initial Gemini button: the selected run was already sent as the
         # dialog opened.  This retry appears only after a failed request.
@@ -2216,34 +2310,45 @@ class OperationsAssistantDialog:
             text=self.section_headers["technical_details"],
             padding=10,
         )
-        ttk.Label(
+        what_lbl = ttk.Label(
             details_frame,
             text=f"{self.section_headers['what_happened']}: {self.presentation.what_happened}",
             wraplength=740,
             justify="left",
-        ).pack(anchor="w", pady=(0, 7))
-        ttk.Label(
+        )
+        what_lbl.pack(anchor="w", pady=(0, 7))
+        why_lbl = ttk.Label(
             details_frame,
             text=f"{self.section_headers['why_it_happened']}: {self.presentation.why_it_happened}",
             wraplength=740,
             justify="left",
-        ).pack(anchor="w", pady=(0, 7))
+        )
+        why_lbl.pack(anchor="w", pady=(0, 7))
+        if wrap_labels is not None:
+            wrap_labels.extend((what_lbl, why_lbl))
         for item in self.case.evidence:
-            ttk.Label(
+            ev_lbl = ttk.Label(
                 details_frame,
                 text=f"{item.type}: {_safe_evidence_summary(item.summary, self.language)}",
                 wraplength=740,
                 justify="left",
-            ).pack(anchor="w", pady=1)
+            )
+            ev_lbl.pack(anchor="w", pady=1)
+            if wrap_labels is not None:
+                wrap_labels.append(ev_lbl)
 
-        footer_frame = ttk.Frame(main_frame)
-        footer_frame.pack(fill="x", pady=(10, 0))
+        pinned_footer = footer_parent is not None
+        footer_frame = ttk.Frame(footer_parent if pinned_footer else main_frame)
+        footer_frame.pack(fill="x", pady=(0, 0) if pinned_footer else (10, 0))
         details_visible = {"value": False}
 
         def toggle_technical_details() -> None:
             details_visible["value"] = not details_visible["value"]
             if details_visible["value"]:
-                details_frame.pack(fill="x", pady=(10, 0), before=footer_frame)
+                if pinned_footer:
+                    details_frame.pack(fill="x", pady=(10, 0))
+                else:
+                    details_frame.pack(fill="x", pady=(10, 0), before=footer_frame)
                 details_button.configure(text=self.hide_technical_details_text)
             else:
                 details_frame.pack_forget()

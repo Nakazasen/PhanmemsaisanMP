@@ -23,6 +23,11 @@ from src.services.fiscal_year_knowledge_update import (
     validate_update_item,
 )
 from src.services.i18n import SUPPORTED_LANGUAGES, translate_for_language
+from src.ui.window_layout import (
+    bind_dynamic_wraplength,
+    bind_mousewheel_to_canvas,
+    place_window_in_work_area,
+)
 
 
 _ACTIVE_UPDATE_DIALOGS: Dict[Any, FiscalYearKnowledgeUpdateDialog] = {}
@@ -106,8 +111,6 @@ class FiscalYearKnowledgeUpdateDialog:
             self.window = tk.Tk()
 
         self.window.title(self._t("fy_knowledge_update_dialog_title"))
-        self.window.geometry("780x820")
-        self.window.minsize(680, 640)
         self.window.configure(bg="#f8fafc")
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.bind("<Destroy>", lambda event: event.widget is self.window and _ACTIVE_UPDATE_DIALOGS.pop(self.parent, None), add="+")
@@ -115,37 +118,50 @@ class FiscalYearKnowledgeUpdateDialog:
         apply_modern_dialog_style(self.window)
 
         # 1. Header Frame
-        header = tk.Frame(self.window, bg="#ffffff", height=74)
-        header.pack(fill="x")
-        header.pack_propagate(False)
+        header = tk.Frame(self.window, bg="#ffffff")
+        header.pack(side="top", fill="x")
 
         badge_frame = tk.Frame(header, bg="#e0f2fe", padx=8, pady=4)
         badge_frame.pack(side="left", padx=(18, 12), pady=14)
         tk.Label(badge_frame, text="✦", bg="#e0f2fe", fg="#0284c7", font=("Segoe UI", 16, "bold")).pack()
 
         title_block = tk.Frame(header, bg="#ffffff")
-        title_block.pack(side="left", pady=12)
-        tk.Label(
+        title_block.pack(side="left", fill="x", expand=True, padx=(0, 16), pady=12)
+        title_lbl = tk.Label(
             title_block,
             text=self._t("fy_knowledge_update_dialog_title"),
             bg="#ffffff", fg="#0f172a", font=("Segoe UI", 12, "bold"),
-        ).pack(anchor="w")
+            justify="left",
+            wraplength=560,
+        )
+        title_lbl.pack(anchor="w")
         sub_text = {
             "vi": "Bổ sung quy tắc nghiệp vụ cho năm tài chính mới mà không sửa đổi tài liệu cũ.",
             "en": "Add business rules for new fiscal years without modifying legacy records.",
             "ja": "過去の記録を変更することなく、新年度の業務ルールを登録します。",
         }.get(self.language, "Bổ sung quy tắc nghiệp vụ cho năm tài chính mới.")
-        tk.Label(
+        sub_lbl = tk.Label(
             title_block,
             text=sub_text,
             bg="#ffffff", fg="#64748b", font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(2, 0))
+            justify="left",
+            wraplength=560,
+        )
+        sub_lbl.pack(anchor="w", pady=(2, 0))
+        bind_dynamic_wraplength(title_block, (title_lbl, sub_lbl), padding=8, min_wrap=240)
 
-        tk.Frame(self.window, bg="#e2e8f0", height=1).pack(fill="x")
+        tk.Frame(self.window, bg="#e2e8f0", height=1).pack(side="top", fill="x")
 
-        # 2. Scrollable Body
-        body_canvas = tk.Canvas(self.window, bg="#f8fafc", highlightthickness=0, bd=0)
-        scrollbar = ttk.Scrollbar(self.window, orient="vertical", command=body_canvas.yview)
+        # 2. Pack Bottom Action Bar before scrollable body so controls stay visible when resized.
+        bottom_bar = tk.Frame(self.window, bg="#ffffff", padx=20, pady=10)
+        bottom_bar.pack(side="bottom", fill="x")
+        tk.Frame(self.window, bg="#e2e8f0", height=1).pack(side="bottom", fill="x")
+
+        # 3. Scrollable Body inside a dedicated shell so the vertical scrollbar spans full body height.
+        body_shell = tk.Frame(self.window, bg="#f8fafc")
+        body_shell.pack(side="top", fill="both", expand=True)
+        body_canvas = tk.Canvas(body_shell, bg="#f8fafc", highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(body_shell, orient="vertical", command=body_canvas.yview)
         self.form_container = tk.Frame(body_canvas, bg="#f8fafc", padx=20, pady=14)
 
         canvas_window = body_canvas.create_window((0, 0), window=self.form_container, anchor="nw")
@@ -153,8 +169,9 @@ class FiscalYearKnowledgeUpdateDialog:
         body_canvas.bind("<Configure>", lambda e: body_canvas.itemconfigure(canvas_window, width=e.width))
         body_canvas.configure(yscrollcommand=scrollbar.set)
 
-        body_canvas.pack(side="top", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
+        body_canvas.pack(side="left", fill="both", expand=True)
+        bind_mousewheel_to_canvas(self.window, body_canvas)
 
         # Top Row: Fiscal Year & Change Type
         row_top = tk.Frame(self.form_container, bg="#f8fafc")
@@ -293,14 +310,9 @@ class FiscalYearKnowledgeUpdateDialog:
         self.preview_text = tk.Text(preview_frame, height=5, font=("Segoe UI", 9), bg="#f8fafc", relief="flat", wrap="word", state="disabled")
         self.preview_text.pack(fill="both", expand=True)
 
-        # 3. Bottom Action Bar
-        tk.Frame(self.window, bg="#e2e8f0", height=1).pack(fill="x")
-        bottom_bar = tk.Frame(self.window, bg="#ffffff", height=54, padx=20)
-        bottom_bar.pack(fill="x")
-        bottom_bar.pack_propagate(False)
-
+        # Populate bottom action bar
         self.btn_close = ttk.Button(bottom_bar, text=self._t("fy_knowledge_update_cancel_btn"), command=self.close)
-        self.btn_close.pack(side="right", pady=12, padx=(8, 0))
+        self.btn_close.pack(side="right", padx=(8, 0))
 
         self.btn_publish = tk.Button(
             bottom_bar,
@@ -309,12 +321,20 @@ class FiscalYearKnowledgeUpdateDialog:
             font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=4, cursor="hand2",
             command=self._handle_publish,
         )
-        self.btn_publish.pack(side="right", pady=10, padx=(8, 0))
+        self.btn_publish.pack(side="right", padx=(8, 0))
 
         self.btn_draft = ttk.Button(bottom_bar, text=self._t("fy_knowledge_update_save_draft_btn"), command=self._handle_save_draft)
-        self.btn_draft.pack(side="right", pady=12)
+        self.btn_draft.pack(side="right")
 
         self._update_preview()
+        place_window_in_work_area(
+            self.window,
+            780,
+            760,
+            parent=self.parent,
+            min_width=640,
+            min_height=460,
+        )
 
     @property
     def title_var(self) -> tk.StringVar:

@@ -186,6 +186,13 @@ from src.parsers.manual_headcount import (
     resolve_manual_headcount_source_dir,
     validate_manual_headcount_rows,
 )
+from src.ui.window_layout import (
+    bind_dynamic_wraplength,
+    bind_mousewheel_to_canvas,
+    enable_window_minmax_buttons,
+    place_window_in_work_area,
+    transfer_modal_grab,
+)
 from src.utils.excel_helpers import (
     find_form_template_structure_issues,
     find_hub_sheet_name,
@@ -947,8 +954,7 @@ class MPManagerApp:
         set_current_language(initial_lang)
         self.language_var = tk.StringVar(value=get_language_name(initial_lang))
         width, height = self._initial_window_size(root.winfo_screenwidth(), root.winfo_screenheight())
-        self.root.geometry(f"{width}x{height}")
-        self.root.minsize(480, 360)
+        place_window_in_work_area(self.root, width, height, min_width=480, min_height=360)
         self.application_version = self._application_version()
         initial_fiscal_year = _default_fiscal_year()
         self.project, project_created = discover_or_create_project(BASE_DIR, initial_fiscal_year)
@@ -985,6 +991,7 @@ class MPManagerApp:
         self._variance_editor = None
         self._user_guide_window = None
         self._run_history_window = None
+        self._uniform_policy_target_var = None
         self.ui_thread_id = threading.get_ident()
         self.ui_queue = queue.Queue()
         # C-AGENT deployment policy: loaded from env vars at startup (fail-closed).
@@ -1440,9 +1447,8 @@ class MPManagerApp:
         paths = self._project_paths(fiscal_year)
         dialog = tk.Toplevel(self.root)
         dialog.title(t("config_project_storage_title", fiscal_year=fiscal_year))
-        dialog.geometry("820x430")
         dialog.transient(self.root)
-        dialog.grab_set()
+        enable_window_minmax_buttons(dialog)
         dialog.columnconfigure(1, weight=1)
 
         fields = [
@@ -1456,41 +1462,51 @@ class MPManagerApp:
         ]
         variables = {}
         for row, (label, key_name, value, kind) in enumerate(fields):
-            ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=12, pady=8)
-            variable = tk.StringVar(value=value)
+            ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=12, pady=5)
+            variable = tk.StringVar(master=dialog, value=value)
             variables[key_name] = variable
-            ttk.Entry(dialog, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=8, pady=8)
+            ttk.Entry(dialog, textvariable=variable, width=52).grid(row=row, column=1, sticky="ew", padx=8, pady=5)
             if kind == "dir":
-                command = lambda var=variable, title=label: self._choose_project_directory(var, title)
+                command = lambda var=variable, title=label: self._choose_project_directory(
+                    var, title, parent=dialog
+                )
             elif kind == "save_db":
                 command = lambda var=variable, title=label: self._choose_project_save_db(
                     var, title, parent=dialog
                 )
             elif kind == "file":
-                command = lambda var=variable, title=label: self._choose_project_file(var, title)
+                command = lambda var=variable, title=label: self._choose_project_file(
+                    var, title, parent=dialog
+                )
             else:
                 command = None
             if command is not None:
                 if key_name == "uniform_policy":
                     row_btns = ttk.Frame(dialog)
-                    row_btns.grid(row=row, column=2, padx=(0, 12), pady=8, sticky="e")
+                    row_btns.grid(row=row, column=2, padx=(0, 12), pady=5, sticky="e")
                     ttk.Button(row_btns, text=t("btn_choose"), command=command).pack(side="left")
                     ttk.Button(
                         row_btns,
-                        text="Chỉnh sửa...",
-                        command=lambda var=variable: self.open_uniform_policy_editor(target_var=var),
+                        text=t("btn_edit"),
+                        command=lambda var=variable: self.open_uniform_policy_editor(
+                            target_var=var, parent=dialog
+                        ),
                     ).pack(side="left", padx=(6, 0))
                 else:
-                    ttk.Button(dialog, text=t("btn_choose"), command=command).grid(row=row, column=2, padx=(0, 12), pady=8)
+                    ttk.Button(dialog, text=t("btn_choose"), command=command).grid(row=row, column=2, padx=(0, 12), pady=5)
 
-        ttk.Label(
+        hint_lbl = ttk.Label(
             dialog,
             text=t("storage_paths_hint"),
             wraplength=760,
-        ).grid(row=len(fields), column=0, columnspan=3, sticky="w", padx=12, pady=(8, 16))
+            justify="left",
+        )
+        hint_lbl.grid(row=len(fields), column=0, columnspan=3, sticky="nw", padx=12, pady=(6, 8))
+        dialog.rowconfigure(len(fields), weight=1)
+        bind_dynamic_wraplength(dialog, (hint_lbl,), padding=24, min_wrap=360)
 
         button_bar = ttk.Frame(dialog)
-        button_bar.grid(row=len(fields) + 1, column=0, columnspan=3, sticky="e", padx=12, pady=12)
+        button_bar.grid(row=len(fields) + 1, column=0, columnspan=3, sticky="e", padx=12, pady=(4, 12))
         ttk.Button(button_bar, text=t("btn_cancel"), command=dialog.destroy).pack(side="right")
 
         def _clean_input_path(val: str) -> str:
@@ -1529,10 +1545,30 @@ class MPManagerApp:
         ttk.Button(button_bar, text=t("btn_save_config"), style="Primary.TButton", command=save_configuration).pack(
             side="right", padx=(0, 8)
         )
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        place_window_in_work_area(
+            dialog,
+            840,
+            430,
+            parent=self.root,
+            min_width=640,
+            min_height=410,
+            fit_content=True,
+        )
+        transfer_modal_grab(dialog, force=True)
 
     @staticmethod
-    def _choose_project_file(variable: tk.StringVar, title: str) -> None:
-        path = filedialog.askopenfilename(title=t("choose_path_title", name=title))
+    def _choose_project_file(
+        variable: tk.StringVar,
+        title: str,
+        *,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        options: dict[str, object] = {"title": t("choose_path_title", name=title)}
+        if parent is not None:
+            options["parent"] = parent
+        path = filedialog.askopenfilename(**options)
         if path:
             variable.set(path)
 
@@ -1570,8 +1606,16 @@ class MPManagerApp:
             variable.set(path)
 
     @staticmethod
-    def _choose_project_directory(variable: tk.StringVar, title: str) -> None:
-        path = filedialog.askdirectory(title=t("choose_path_title", name=title))
+    def _choose_project_directory(
+        variable: tk.StringVar,
+        title: str,
+        *,
+        parent: tk.Misc | None = None,
+    ) -> None:
+        options: dict[str, object] = {"title": t("choose_path_title", name=title)}
+        if parent is not None:
+            options["parent"] = parent
+        path = filedialog.askdirectory(**options)
         if path:
             variable.set(path)
 
@@ -1678,7 +1722,7 @@ class MPManagerApp:
         style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=10)
 
     def setup_ui(self):
-        shell = ttk.Frame(self.root, padding=12)
+        shell = ttk.Frame(self.root, padding=10)
         shell.pack(fill=tk.BOTH, expand=True)
         shell.columnconfigure(0, weight=1)
         shell.rowconfigure(0, weight=1)
@@ -1698,7 +1742,7 @@ class MPManagerApp:
         vertical_scrollbar.grid(row=0, column=1, sticky="ns")
         horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
 
-        container = ttk.Frame(content_canvas, padding=8)
+        container = ttk.Frame(content_canvas, padding=6)
         content_window = content_canvas.create_window((0, 0), window=container, anchor="nw")
 
         def refresh_scroll_region(_event=None):
@@ -1719,17 +1763,12 @@ class MPManagerApp:
         container.bind("<Configure>", refresh_scroll_region)
         content_canvas.bind("<Configure>", resize_content_width)
         content_canvas.after_idle(lambda: content_canvas.yview_moveto(0.0))
-
-        def scroll_content(event):
-            content_canvas.yview_scroll(int(-event.delta / 120), "units")
-
-        content_canvas.bind("<Enter>", lambda _event: content_canvas.bind_all("<MouseWheel>", scroll_content))
-        content_canvas.bind("<Leave>", lambda _event: content_canvas.unbind_all("<MouseWheel>"))
+        bind_mousewheel_to_canvas(self.root, content_canvas)
 
         container.columnconfigure(1, weight=1)
 
         header_frame = ttk.Frame(container)
-        header_frame.grid(row=0, column=0, sticky="w", pady=(0, 16))
+        header_frame.grid(row=0, column=0, sticky="w", pady=(0, 10))
         self.main_heading = ttk.Label(header_frame, text="", style="Header.TLabel")
         self.main_heading.pack(anchor="w")
         self.version_lbl = ttk.Label(
@@ -1739,7 +1778,7 @@ class MPManagerApp:
         )
         self.version_lbl.pack(anchor="w", pady=(2, 0))
         project_bar = ttk.Frame(container)
-        project_bar.grid(row=0, column=1, columnspan=2, sticky="e", pady=(0, 16))
+        project_bar.grid(row=0, column=1, columnspan=2, sticky="e", pady=(0, 10))
 
         lang_frame = ttk.Frame(project_bar)
         lang_frame.pack(side="left", padx=(0, 12))
@@ -1781,22 +1820,22 @@ class MPManagerApp:
         )
 
         self.template_lbl = ttk.Label(container, text=t("template_label"))
-        self.template_lbl.grid(row=3, column=0, sticky="w", pady=(14, 4))
+        self.template_lbl.grid(row=3, column=0, sticky="w", pady=(8, 4))
         self.template_path_entry = ttk.Entry(container, textvariable=self.template_path)
         self.template_path_entry.grid(
-            row=3, column=1, sticky="ew", padx=(0, 8), pady=(14, 4)
+            row=3, column=1, sticky="ew", padx=(0, 8), pady=(8, 4)
         )
         template_buttons = ttk.Frame(container)
-        template_buttons.grid(row=3, column=2, sticky="w", pady=(14, 4))
+        template_buttons.grid(row=3, column=2, sticky="w", pady=(8, 4))
         self.browse_template_file_btn = ttk.Button(
             template_buttons,
-            text="Chọn file...",
+            text=t("btn_browse_file"),
             command=self.browse_template,
         )
         self.browse_template_file_btn.pack(side="left")
         self.browse_template_dir_btn = ttk.Button(
             template_buttons,
-            text="Chọn thư mục...",
+            text=t("btn_browse_dir"),
             command=self.browse_template_dir,
         )
         self.browse_template_dir_btn.pack(side="left", padx=(6, 0))
@@ -1899,7 +1938,7 @@ class MPManagerApp:
             self.action_buttons.append((btn, key))
 
         ttk.Separator(container, orient=tk.HORIZONTAL).grid(
-            row=10, column=0, columnspan=3, sticky="ew", pady=12
+            row=10, column=0, columnspan=3, sticky="ew", pady=8
         )
 
         check_actions = ttk.Frame(container)
@@ -1910,22 +1949,31 @@ class MPManagerApp:
             command=lambda: self._mark_preflight_stale(force_refresh=True),
         )
         self.deep_scan_btn.pack(side="left")
-        ttk.Label(
+        preflight_status_lbl = ttk.Label(
             container,
             textvariable=self.preflight_status,
             font=("Segoe UI", 9, "italic"),
             wraplength=700,
-        ).grid(row=11, column=1, columnspan=2, sticky="w", padx=(8, 0))
+        )
+        preflight_status_lbl.grid(row=11, column=1, columnspan=2, sticky="w", padx=(8, 0))
+        bind_dynamic_wraplength(content_canvas, (self.workflow_next_action,), padding=28, min_wrap=280)
+        bind_dynamic_wraplength(
+            content_canvas,
+            (preflight_status_lbl,),
+            padding=40,
+            min_wrap=220,
+            extra_padding_fn=check_actions.winfo_reqwidth,
+        )
         self.start_btn = ttk.Button(
             container,
             text=t("start_pipeline_btn"),
             style="Primary.TButton",
             command=self.start_pipeline,
         )
-        self.start_btn.grid(row=12, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.start_btn.grid(row=12, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         log_frame = ttk.Frame(shell)
-        log_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        log_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         log_frame.columnconfigure(0, weight=1)
         self.log_title_lbl = ttk.Label(log_frame, text=t("process_log_title"))
         self.log_title_lbl.grid(row=0, column=0, sticky="w", pady=(0, 4))
@@ -2076,7 +2124,22 @@ class MPManagerApp:
 
             self._mascot_text_lbl = _MascotTextProxy(self)
 
-            self._mascot_drag = {"start_x": 0, "start_y": 0, "moved": False}
+            self._mascot_drag = {"start_x": 0, "start_y": 0, "moved": False, "custom_pos": False}
+
+            def _clamp_mascot_position(target_x: int | None = None, target_y: int | None = None):
+                if not self._mascot_canvas.winfo_exists():
+                    return
+                root_w = max(100, self.root.winfo_width())
+                root_h = max(100, self.root.winfo_height())
+                frame_w = max(1, self._mascot_canvas.winfo_width() or canvas_w)
+                frame_h = max(1, self._mascot_canvas.winfo_height() or canvas_h)
+                cur_x = self._mascot_canvas.winfo_x() if target_x is None else target_x
+                cur_y = self._mascot_canvas.winfo_y() if target_y is None else target_y
+                max_x = max(10, root_w - frame_w - 10)
+                max_y = max(10, root_h - frame_h - 10)
+                new_x = max(10, min(max_x, cur_x))
+                new_y = max(10, min(max_y, cur_y))
+                self._mascot_canvas.place(x=new_x, y=new_y, relx=0, rely=0, anchor="nw")
 
             def on_drag_start(event):
                 self._mascot_drag["start_x"] = event.x_root
@@ -2092,21 +2155,19 @@ class MPManagerApp:
                 dy = event.y_root - self._mascot_drag["start_y"]
                 if abs(dx) > 3 or abs(dy) > 3:
                     self._mascot_drag["moved"] = True
-
-                cur_x = self._mascot_canvas.winfo_x() + dx
-                cur_y = self._mascot_canvas.winfo_y() + dy
-
-                root_w = max(100, self.root.winfo_width())
-                root_h = max(100, self.root.winfo_height())
-                frame_w = self._mascot_canvas.winfo_width()
-                frame_h = self._mascot_canvas.winfo_height()
-
-                new_x = max(10, min(root_w - frame_w - 10, cur_x))
-                new_y = max(10, min(root_h - frame_h - 10, cur_y))
-
-                self._mascot_canvas.place(x=new_x, y=new_y, relx=0, rely=0, anchor="nw")
+                self._mascot_drag["custom_pos"] = True
+                _clamp_mascot_position(
+                    self._mascot_canvas.winfo_x() + dx,
+                    self._mascot_canvas.winfo_y() + dy,
+                )
                 self._mascot_drag["start_x"] = event.x_root
                 self._mascot_drag["start_y"] = event.y_root
+
+            def on_root_configure(event):
+                if event.widget is self.root and self._mascot_drag.get("custom_pos"):
+                    _clamp_mascot_position()
+
+            self.root.bind("<Configure>", on_root_configure, add="+")
 
             def on_drag_release(event):
                 if not self._mascot_drag["moved"]:
@@ -2157,6 +2218,10 @@ class MPManagerApp:
             self.exchange_rate_hint_lbl.configure(text=t("exchange_rate_hint"))
         if hasattr(self, "template_lbl"):
             self.template_lbl.configure(text=t("template_label"))
+        if hasattr(self, "browse_template_file_btn"):
+            self.browse_template_file_btn.configure(text=t("btn_browse_file"))
+        if hasattr(self, "browse_template_dir_btn"):
+            self.browse_template_dir_btn.configure(text=t("btn_browse_dir"))
         if hasattr(self, "cost_source_lbl"):
             self.cost_source_lbl.configure(text=t("cost_source_dir_label"))
         if hasattr(self, "headcount_source_lbl"):
@@ -2522,8 +2587,42 @@ class MPManagerApp:
             self._save_path_preference("template_path", path, "Selected FORM template directory")
             self._reload_exchange_rate_from_template()
 
-    def open_uniform_policy_editor(self, *, target_var: tk.StringVar | None = None):
-        if self._focus_existing_editor("_uniform_policy_editor"):
+    def open_uniform_policy_editor(
+        self,
+        *,
+        target_var: tk.StringVar | None = None,
+        parent: tk.Misc | None = None,
+    ):
+        self._uniform_policy_target_var = target_var
+        if self._focus_existing_editor("_uniform_policy_editor", parent=parent):
+            existing = getattr(self, "_uniform_policy_editor", None)
+            if existing is not None and parent is not None:
+                transfer_modal_grab(existing, force=False)
+                if parent is not self.root and isinstance(parent, tk.Misc):
+                    def _on_modal_parent_destroy(
+                        event: tk.Event,
+                        win: tk.Misc = existing,
+                        owner_win: tk.Misc = parent,
+                        bound_var: tk.StringVar | None = target_var,
+                    ) -> None:
+                        if getattr(event, "widget", None) is not owner_win:
+                            return
+                        if getattr(self, "_uniform_policy_target_var", None) is bound_var:
+                            self._uniform_policy_target_var = None
+                        try:
+                            if not win.winfo_exists():
+                                return
+                            if getattr(win, "_mp_prev_grab", None) is owner_win:
+                                win._mp_prev_grab = None  # type: ignore[attr-defined]
+                                if win.grab_current() is win:
+                                    win.grab_release()
+                            if self.root.winfo_exists():
+                                win.transient(self.root)
+                                enable_window_minmax_buttons(win)
+                        except tk.TclError:
+                            pass
+
+                    parent.bind("<Destroy>", _on_modal_parent_destroy, add="+")
             return
         from src.services.fiscal_run import resolve_uniform_policy_path
         from src.services.uniform_policy_store import shared_uniform_policy_path
@@ -2534,11 +2633,19 @@ class MPManagerApp:
         shared_path = shared_uniform_policy_path(fiscal_year, runtime_root=self.project.root_dir)
         current_policy = target_var.get().strip() if target_var is not None else (paths.uniform_policy_path or "")
 
+        def _set_active_target_var(value: str) -> None:
+            active_target = getattr(self, "_uniform_policy_target_var", None)
+            if active_target is None:
+                return
+            try:
+                active_target.set(value)
+            except tk.TclError:
+                self._uniform_policy_target_var = None
+
         def _handle_saved(saved_path: str) -> None:
             self.project.update_fiscal_paths(fiscal_year, uniform_policy_path=saved_path)
             self.project.save()
-            if target_var is not None:
-                target_var.set(saved_path)
+            _set_active_target_var(saved_path)
             self._mark_preflight_stale(force_refresh=True)
             self.log(f"Đã lưu bảng quy định đồng phục FY{fiscal_year}: {saved_path}")
 
@@ -2552,23 +2659,22 @@ class MPManagerApp:
             stored_value = "" if matches_auto else published_path
             self.project.update_fiscal_paths(fiscal_year, uniform_policy_path=stored_value)
             self.project.save()
-            if target_var is not None:
-                target_var.set(stored_value)
+            _set_active_target_var(stored_value)
             self._mark_preflight_stale(force_refresh=True)
             self.log(f"Đã xuất bảng quy định đồng phục FY{fiscal_year} lên LAN dùng chung: {published_path}")
 
         def _handle_deleted(removed_path: str) -> None:
             active = self._project_paths(fiscal_year).uniform_policy_path or ""
-            if active and os.path.normcase(os.path.abspath(active)) == os.path.normcase(os.path.abspath(removed_path)):
+            if active and os.path.normcase(os.path.realpath(active)) == os.path.normcase(os.path.realpath(removed_path)):
                 self.project.update_fiscal_paths(fiscal_year, uniform_policy_path="")
                 self.project.save()
-            if target_var is not None:
-                target_var.set("")
+            _set_active_target_var("")
             self._mark_preflight_stale(force_refresh=True)
             self.log(f"Đã xóa bảng quy định đồng phục FY{fiscal_year}: {removed_path}")
 
+        owner = parent if parent is not None else self.root
         editor = build_uniform_policy_editor(
-            self.root,
+            owner,
             fiscal_year=fiscal_year,
             project_root=self.project.root_dir,
             template_path=self.template_path.get().strip(),
@@ -2578,7 +2684,14 @@ class MPManagerApp:
             shared_policy_path=shared_path,
             on_published_lan=_handle_published_lan,
         )
-        self._register_singleton_editor("_uniform_policy_editor", editor)
+        editor.bind(
+            "<Destroy>",
+            lambda event, win=editor: setattr(self, "_uniform_policy_target_var", None)
+            if getattr(event, "widget", None) is win
+            else None,
+            add="+",
+        )
+        self._register_singleton_editor("_uniform_policy_editor", editor, preserve_protocol=True)
 
     def browse_source_dir(self):
         initial_dir = self.source_dir.get().strip()
@@ -2679,20 +2792,23 @@ class MPManagerApp:
 
         dialog = tk.Toplevel(self.root)
         dialog.title(t("headcount_source_exceptions_title"))
-        dialog.geometry("940x640")
-        dialog.minsize(760, 480)
         dialog.transient(self.root)
-        dialog.grab_set()
+        enable_window_minmax_buttons(dialog)
         outcome = {"value": None}
 
+        buttons = ttk.Frame(dialog, padding=(14, 8, 14, 14))
+        buttons.pack(side=tk.BOTTOM, fill=tk.X)
+
         outer = ttk.Frame(dialog, padding=14)
-        outer.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(
+        outer.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        guide_lbl = ttk.Label(
             outer,
             text=t("headcount_source_exceptions_guide"),
             wraplength=880,
             justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(0, 10))
+        )
+        guide_lbl.pack(fill=tk.X, pady=(0, 10))
+        wrap_labels = [guide_lbl]
 
         canvas = tk.Canvas(outer, highlightthickness=0)
         scrollbar = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
@@ -2701,8 +2817,9 @@ class MPManagerApp:
         window_id = canvas.create_window((0, 0), window=content, anchor="nw")
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
         canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        bind_mousewheel_to_canvas(dialog, canvas)
 
         variables = []
 
@@ -2710,9 +2827,11 @@ class MPManagerApp:
             if not items:
                 return
             ttk.Label(content, text=title, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 2))
-            ttk.Label(content, text=explanation, wraplength=850, justify=tk.LEFT).pack(anchor="w", pady=(0, 6))
+            exp_lbl = ttk.Label(content, text=explanation, wraplength=850, justify=tk.LEFT)
+            exp_lbl.pack(anchor="w", pady=(0, 6))
+            wrap_labels.append(exp_lbl)
             for parsed in items:
-                variable = tk.BooleanVar(value=False)
+                variable = tk.BooleanVar(master=dialog, value=False)
                 expected = " / ".join(
                     value for value in (
                         getattr(parsed, "department_name_jp", ""),
@@ -2742,9 +2861,7 @@ class MPManagerApp:
             t("headcount_source_name_mismatch_desc"),
             "name",
         )
-
-        buttons = ttk.Frame(dialog, padding=(14, 8, 14, 14))
-        buttons.pack(fill=tk.X)
+        bind_dynamic_wraplength(outer, wrap_labels, padding=40, min_wrap=280)
 
         def submit():
             approved_unknown = {path for kind, path, var in variables if kind == "unknown" and var.get()}
@@ -2755,8 +2872,14 @@ class MPManagerApp:
 
         ttk.Button(buttons, text=t("btn_cancel"), command=dialog.destroy).pack(side=tk.RIGHT, padx=(8, 0))
         ttk.Button(buttons, text=t("btn_continue_selection"), command=submit).pack(side=tk.RIGHT)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        self.root.wait_window(dialog)
+        place_window_in_work_area(dialog, 940, 620, parent=self.root, min_width=680, min_height=420)
+        restore_grab = transfer_modal_grab(dialog, force=True)
+        try:
+            self.root.wait_window(dialog)
+        finally:
+            restore_grab()
         return outcome["value"]
 
     def update_headcount_database(self):
@@ -2896,31 +3019,37 @@ class MPManagerApp:
 
         editor = tk.Toplevel(self.root)
         editor.title(f"{t('output_cost_row_order_title')} - {cc_code}")
-        editor.geometry("960x580")
         editor.transient(self.root)
+        enable_window_minmax_buttons(editor)
         editor.lift()
         editor.focus_force()
         close_editor_base = self._register_singleton_editor("_output_cost_row_order_editor", editor)
         frame = ttk.Frame(editor, padding=12)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=t("output_cost_row_order_hint"), wraplength=900).pack(anchor="w", pady=(0, 6))
+        hint_lbl = ttk.Label(frame, text=t("output_cost_row_order_hint"), wraplength=900, justify="left")
+        hint_lbl.pack(side="top", anchor="w", fill="x", pady=(0, 6))
 
         override_banner = ttk.Label(
             frame,
             text=t("output_cost_row_order_override_banner"),
             foreground="#8A4B08",
             wraplength=900,
+            justify="left",
         )
         if has_override:
-            override_banner.pack(anchor="w", pady=(0, 6))
+            override_banner.pack(side="top", anchor="w", fill="x", pady=(0, 6))
+        bind_dynamic_wraplength(frame, (hint_lbl, override_banner), padding=24, min_wrap=280)
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(8, 0))
 
         tree_frame = ttk.Frame(frame)
-        tree_frame.pack(fill="both", expand=True)
+        tree_frame.pack(side="top", fill="both", expand=True)
         tree = ttk.Treeview(
             tree_frame,
             columns=("no", "kind", "account", "description"),
             show="headings",
-            height=18,
+            height=10,
             selectmode="extended",
         )
         def _measure_description_width(items) -> int:
@@ -3179,9 +3308,14 @@ class MPManagerApp:
                 messagebox.showerror(
                     t("output_cost_row_order_title"),
                     t("output_cost_row_order_error", error=str(exc)),
+                    parent=editor,
                 )
                 return
-            messagebox.showinfo(t("output_cost_row_order_title"), t("output_cost_row_order_saved", count=len(ordered_rows)))
+            messagebox.showinfo(
+                t("output_cost_row_order_title"),
+                t("output_cost_row_order_saved", count=len(ordered_rows)),
+                parent=editor,
+            )
             close_editor()
 
         def reset_to_source_order():
@@ -3189,6 +3323,7 @@ class MPManagerApp:
             if not messagebox.askyesno(
                 t("output_cost_row_order_title"),
                 t("output_cost_row_order_reset_confirm", cc=cc_code),
+                parent=editor,
             ):
                 return
             try:
@@ -3198,6 +3333,7 @@ class MPManagerApp:
                 messagebox.showerror(
                     t("output_cost_row_order_title"),
                     t("output_cost_row_order_error", error=str(exc)),
+                    parent=editor,
                 )
                 return
             ordered_rows[:] = list(refreshed)
@@ -3212,10 +3348,9 @@ class MPManagerApp:
                     cc=cc_code,
                     manual=result.get("manual_rows", 0),
                 ),
+                parent=editor,
             )
 
-        buttons = ttk.Frame(frame)
-        buttons.pack(fill="x", pady=(8, 0))
         ttk.Button(buttons, text=t("btn_move_up"), command=lambda: move_selected(-1)).pack(side="left")
         ttk.Button(buttons, text=t("btn_move_down"), command=lambda: move_selected(1)).pack(side="left", padx=(6, 0))
         reset_btn = ttk.Button(
@@ -3232,6 +3367,7 @@ class MPManagerApp:
         tree.bind("<ButtonRelease-1>", finish_drag)
         editor.bind("<Escape>", lambda _event: reset_drag_state())
         redraw()
+        place_window_in_work_area(editor, 960, 580, parent=self.root, min_width=680, min_height=400)
 
     def open_source_order_editor(self):
         source_dir = self.source_dir.get() or BASE_DIR
@@ -3244,20 +3380,23 @@ class MPManagerApp:
 
         editor = tk.Toplevel(self.root)
         editor.title(t("source_order_title"))
-        editor.geometry("980x520")
         editor.transient(self.root)
-        editor.grab_set()
+        enable_window_minmax_buttons(editor)
 
         frame = ttk.Frame(editor, padding=12)
         frame.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(
+        instruction_lbl = ttk.Label(
             frame,
             text=t("source_order_instruction"),
             wraplength=900,
-        ).grid(row=0, column=0, columnspan=6, sticky="w", pady=(0, 4))
-        summary_var = tk.StringVar()
-        ttk.Label(frame, textvariable=summary_var).grid(row=1, column=0, columnspan=6, sticky="w", pady=(0, 8))
+            justify="left",
+        )
+        instruction_lbl.pack(side="top", anchor="w", fill="x", pady=(0, 4))
+        summary_var = tk.StringVar(master=editor)
+        summary_lbl = ttk.Label(frame, textvariable=summary_var, wraplength=900, justify="left")
+        summary_lbl.pack(side="top", anchor="w", fill="x", pady=(0, 8))
+        bind_dynamic_wraplength(frame, (instruction_lbl, summary_lbl), padding=24, min_wrap=280)
 
         category_labels = {
             code: CATEGORY_DISPLAY_NAMES.get(code, code)
@@ -3303,10 +3442,16 @@ class MPManagerApp:
                 return detection_codes.get(text, text)
             return text
 
+        buttons = ttk.Frame(frame)
+        buttons.pack(side="bottom", fill="x", pady=(8, 0))
+        form = ttk.Frame(frame)
+        form.pack(side="bottom", fill="x", pady=(8, 0))
+        form.columnconfigure(1, weight=1)
+
         columns = MANIFEST_COLUMNS
         tree_frame = ttk.Frame(frame)
-        tree_frame.grid(row=2, column=0, columnspan=6, sticky="nsew")
-        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=13)
+        tree_frame.pack(side="top", fill=tk.BOTH, expand=True)
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=10)
         headings = {
             "order": t("source_col_order"), "category": t("source_col_category"), "filename": t("source_col_filename"),
             "enabled": t("source_col_enabled"), "description": t("source_col_description"), "status": t("source_col_status"),
@@ -3317,7 +3462,13 @@ class MPManagerApp:
                   "signature": 90, "reason": 340}
         for column in columns:
             tree.heading(column, text=headings[column])
-            tree.column(column, width=widths[column], anchor="center" if column in {"order", "enabled", "status"} else "w")
+            tree.column(
+                column,
+                width=widths[column],
+                minwidth=44,
+                anchor="center" if column in {"order", "enabled", "status"} else "w",
+                stretch=False,
+            )
         tree.grid(row=0, column=0, sticky="nsew")
 
         vertical_scrollbar = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=tree.yview)
@@ -3331,10 +3482,8 @@ class MPManagerApp:
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
 
-        form = ttk.Frame(frame)
-        form.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(10, 0))
         ttk.Label(form, text=t("source_form_category_label")).grid(row=0, column=0, sticky="w")
-        category_var = tk.StringVar()
+        category_var = tk.StringVar(master=editor)
         category_combo = ttk.Combobox(
             form,
             textvariable=category_var,
@@ -3345,22 +3494,23 @@ class MPManagerApp:
         category_combo.grid(row=1, column=0, sticky="w", padx=(0, 8))
 
         ttk.Label(form, text=t("source_form_filename_label")).grid(row=0, column=1, sticky="w")
-        filename_var = tk.StringVar()
-        ttk.Entry(form, textvariable=filename_var, width=70).grid(row=1, column=1, sticky="w")
+        filename_var = tk.StringVar(master=editor)
+        ttk.Entry(form, textvariable=filename_var, width=36).grid(row=1, column=1, sticky="ew")
         ttk.Button(
             form,
             text=t("btn_browse_file"),
             command=lambda: browse_manifest_file(),
         ).grid(row=1, column=2, sticky="w", padx=(6, 8))
 
-        enabled_var = tk.IntVar(value=1)
+        enabled_var = tk.IntVar(master=editor, value=1)
         ttk.Checkbutton(form, text=t("source_use_row"), variable=enabled_var).grid(row=1, column=3, sticky="w")
 
         ttk.Label(form, text=t("source_col_description")).grid(row=2, column=0, sticky="w", pady=(8, 0))
-        description_var = tk.StringVar()
-        ttk.Entry(form, textvariable=description_var, width=96).grid(
-            row=3, column=0, columnspan=3, sticky="w", pady=(0, 8)
+        description_var = tk.StringVar(master=editor)
+        ttk.Entry(form, textvariable=description_var, width=48).grid(
+            row=3, column=0, columnspan=4, sticky="ew", pady=(0, 4)
         )
+        editor._tk_vars = (summary_var, category_var, filename_var, enabled_var, description_var)
 
         def rows_from_tree() -> list[dict[str, str]]:
             rows: list[dict[str, str]] = []
@@ -3429,6 +3579,7 @@ class MPManagerApp:
 
         def browse_manifest_file() -> None:
             path = filedialog.askopenfilename(
+                parent=editor,
                 initialdir=source_dir,
                 filetypes=[(t("excel_file_type"), "*.xlsx *.xls"), (t("all_files_type"), "*.*")],
             )
@@ -3444,7 +3595,9 @@ class MPManagerApp:
             category = category_codes.get(category_label, category_label)
             filename = filename_var.get().strip()
             if not category or not filename:
-                messagebox.showwarning(t("missing_data_title"), t("source_order_missing_data_msg"))
+                messagebox.showwarning(
+                    t("missing_data_title"), t("source_order_missing_data_msg"), parent=editor
+                )
                 return
             description = description_var.get().strip() or DEFAULT_DESCRIPTIONS.get(category, "")
             enabled = "1" if enabled_var.get() else "0"
@@ -3473,7 +3626,9 @@ class MPManagerApp:
         def ignore_selected() -> None:
             item_id = selected_item()
             if not item_id:
-                messagebox.showwarning(t("no_file_selected_title"), t("source_order_no_file_selected_msg"))
+                messagebox.showwarning(
+                    t("no_file_selected_title"), t("source_order_no_file_selected_msg"), parent=editor
+                )
                 return
             values = list(tree.item(item_id, "values"))
             values[1] = ""
@@ -3510,27 +3665,41 @@ class MPManagerApp:
             try:
                 saved_path = write_source_manifest_xlsx(source_dir, rows_from_tree())
                 self.log(t("manifest_saved_notification", path=saved_path))
-                messagebox.showinfo(t("manifest_save_success_title"), t("manifest_save_success_msg", path=saved_path))
+                messagebox.showinfo(
+                    t("manifest_save_success_title"),
+                    t("manifest_save_success_msg", path=saved_path),
+                    parent=editor,
+                )
                 self._mark_preflight_stale(force_refresh=True)
             except Exception as exc:
-                messagebox.showerror(t("manifest_save_err_title"), t("manifest_save_err_msg", error=str(exc)))
+                messagebox.showerror(
+                    t("manifest_save_err_title"),
+                    t("manifest_save_err_msg", error=str(exc)),
+                    parent=editor,
+                )
 
         tree.bind("<<TreeviewSelect>>", fill_form_from_selection)
         load_rows()
 
-        buttons = ttk.Frame(frame)
-        buttons.grid(row=4, column=0, columnspan=6, sticky="w", pady=(10, 0))
-        ttk.Button(buttons, text=t("btn_add_update"), command=add_or_update).grid(row=0, column=0, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_confirm_type"), command=add_or_update).grid(row=0, column=1, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_ignore_file"), command=ignore_selected).grid(row=0, column=2, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_delete_row"), command=remove_selected).grid(row=0, column=3, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_move_up"), command=lambda: move_selected(-1)).grid(row=0, column=4, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_move_down"), command=lambda: move_selected(1)).grid(row=0, column=5, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_save"), command=save_manifest).grid(row=0, column=6, padx=(0, 6))
-        ttk.Button(buttons, text=t("btn_close"), command=editor.destroy).grid(row=0, column=7, padx=(0, 6))
+        row_actions = ttk.Frame(buttons)
+        row_actions.pack(side="top", fill="x")
+        ttk.Button(row_actions, text=t("btn_add_update"), command=add_or_update).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text=t("btn_confirm_type"), command=add_or_update).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text=t("btn_ignore_file"), command=ignore_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text=t("btn_delete_row"), command=remove_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text=t("btn_move_up"), command=lambda: move_selected(-1)).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text=t("btn_move_down"), command=lambda: move_selected(1)).pack(side="left")
 
-        frame.rowconfigure(2, weight=1)
-        frame.columnconfigure(2, weight=1)
+        dialog_actions = ttk.Frame(buttons)
+        dialog_actions.pack(side="top", fill="x", pady=(6, 0))
+        ttk.Button(dialog_actions, text=t("btn_close"), command=editor.destroy).pack(side="right")
+        ttk.Button(dialog_actions, text=t("btn_save"), style="Primary.TButton", command=save_manifest).pack(
+            side="right", padx=(0, 6)
+        )
+        editor.bind("<Escape>", lambda _event: editor.destroy())
+        editor.protocol("WM_DELETE_WINDOW", editor.destroy)
+        place_window_in_work_area(editor, 980, 560, parent=self.root, min_width=720, min_height=440)
+        transfer_modal_grab(editor, force=True)
 
     @property
     def ALL_COST_CENTERS_LABEL(self) -> str:
@@ -3568,37 +3737,46 @@ class MPManagerApp:
 
         dialog = tk.Toplevel(self.root)
         dialog.title(t("cc_dialog_title"))
-        dialog.geometry("660x600")
-        dialog.minsize(520, 420)
         dialog.transient(self.root)
-        dialog.grab_set()
+        enable_window_minmax_buttons(dialog)
 
-        ttk.Label(
+        heading_lbl = ttk.Label(
             dialog,
             text=t("cc_dialog_heading"),
             font=("Segoe UI", 14, "bold"),
-        ).pack(anchor="w", padx=18, pady=(16, 4))
-        ttk.Label(
+            justify="left",
+            wraplength=600,
+        )
+        heading_lbl.pack(side="top", anchor="w", fill="x", padx=18, pady=(14, 4))
+        desc_lbl = ttk.Label(
             dialog,
             text=t("cc_dialog_desc"),
-        ).pack(anchor="w", padx=18, pady=(0, 10))
+            justify="left",
+            wraplength=600,
+        )
+        desc_lbl.pack(side="top", anchor="w", fill="x", padx=18, pady=(0, 10))
+        bind_dynamic_wraplength(dialog, (heading_lbl, desc_lbl), padding=36, min_wrap=280)
 
         search_shell = ttk.Frame(dialog)
-        search_shell.pack(fill="x", padx=18, pady=(0, 8))
+        search_shell.pack(side="top", fill="x", padx=18, pady=(0, 8))
         ttk.Label(search_shell, text=t("cc_search_label")).pack(side="left")
-        search_var = tk.StringVar()
-        search_entry = ttk.Entry(search_shell, textvariable=search_var, width=38)
+        search_var = tk.StringVar(master=dialog)
+        search_entry = ttk.Entry(search_shell, textvariable=search_var, width=30)
         search_entry.pack(side="left", padx=(6, 6), fill="x", expand=True)
         search_result = ttk.Label(search_shell, text=t("cc_search_matches", count=len(choices)))
         search_result.pack(side="left", padx=(0, 6))
 
+        actions = ttk.Frame(dialog)
+        actions.pack(side="bottom", fill="x", padx=18, pady=12)
+
         list_shell = ttk.Frame(dialog)
-        list_shell.pack(fill="both", expand=True, padx=18)
+        list_shell.pack(side="top", fill="both", expand=True, padx=18)
         canvas = tk.Canvas(list_shell, highlightthickness=1, highlightbackground="#cbd5e1")
         scrollbar = ttk.Scrollbar(list_shell, orient=tk.VERTICAL, command=canvas.yview)
         canvas.configure(yscrollcommand=scrollbar.set)
-        canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        bind_mousewheel_to_canvas(dialog, canvas)
         checklist = ttk.Frame(canvas, padding=8)
         checklist_window = canvas.create_window((0, 0), window=checklist, anchor="nw")
         checklist.bind(
@@ -3613,7 +3791,7 @@ class MPManagerApp:
         selected = set(getattr(self, "_selected_cc_values", []))
         variables = {}
         for choice in choices:
-            variable = tk.BooleanVar(value=choice in selected)
+            variable = tk.BooleanVar(master=dialog, value=choice in selected)
             variables[choice] = variable
         checkbuttons = {}
 
@@ -3651,8 +3829,6 @@ class MPManagerApp:
             self._mark_preflight_stale()
             dialog.destroy()
 
-        actions = ttk.Frame(dialog)
-        actions.pack(fill="x", padx=18, pady=14)
         ttk.Button(actions, text=t("btn_select_all"), command=lambda: set_all(True)).pack(side="left")
         ttk.Button(actions, text=t("btn_deselect_all"), command=lambda: set_all(False)).pack(
             side="left", padx=(6, 0)
@@ -3663,6 +3839,8 @@ class MPManagerApp:
         )
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        place_window_in_work_area(dialog, 660, 580, parent=self.root, min_width=520, min_height=380)
+        transfer_modal_grab(dialog, force=True)
 
     def load_cc_list(self):
         db_path = self._operational_database()
@@ -3834,12 +4012,12 @@ class MPManagerApp:
         editor = tk.Toplevel(self.root)
         editor.title(t("variance_analysis_btn"))
         width, height = MPManagerApp._initial_window_size(self.root.winfo_screenwidth(), self.root.winfo_screenheight())
-        editor.geometry(f"{width}x{height}")
-        editor.minsize(800, 600)
         # Keep the YoY work window associated with its parent.  Without this,
         # Windows can put it behind the main MP window after a file dialog or
         # a message box takes focus.
         editor.transient(self.root)
+        enable_window_minmax_buttons(editor)
+        place_window_in_work_area(editor, width, height, parent=self.root, min_width=800, min_height=540)
         editor.lift()
         editor.focus_force()
         self._register_singleton_editor("_variance_editor", editor)
@@ -3850,29 +4028,51 @@ class MPManagerApp:
             return
         guide = tk.Toplevel(self.root)
         guide.title(t("user_guide_title"))
-        guide.geometry("920x700")
-        guide.minsize(760, 560)
         guide.transient(self.root)
+        enable_window_minmax_buttons(guide)
         guide.lift()
         guide.focus_force()
         close_guide = self._register_singleton_editor("_user_guide_window", guide)
 
         frame = ttk.Frame(guide, padding=14)
         frame.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(frame, text=t("user_guide_title"), style="Header.TLabel").pack(anchor="w")
-        ttk.Label(
+        ttk.Label(frame, text=t("user_guide_title"), style="Header.TLabel").pack(side=tk.TOP, anchor="w")
+        subtitle_lbl = ttk.Label(
             frame,
             text=t("user_guide_subtitle"),
-        ).pack(anchor="w", pady=(2, 10))
+            justify="left",
+            wraplength=860,
+        )
+        subtitle_lbl.pack(side=tk.TOP, anchor="w", fill="x", pady=(2, 10))
+        bind_dynamic_wraplength(frame, (subtitle_lbl,), padding=28, min_wrap=280)
+
+        close_bar = ttk.Frame(frame)
+        close_bar.pack(side=tk.BOTTOM, fill="x", pady=(10, 0))
+        ttk.Button(close_bar, text=t("user_guide_close_btn"), command=close_guide).pack(side="right")
 
         notebook = ttk.Notebook(frame)
-        notebook.pack(fill=tk.BOTH, expand=True)
-        quick = ttk.Frame(notebook, padding=14)
+        notebook.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        quick_tab = ttk.Frame(notebook)
         details = ttk.Frame(notebook, padding=8)
-        notebook.add(quick, text=t("user_guide_quick_tab"))
+        notebook.add(quick_tab, text=t("user_guide_quick_tab"))
         notebook.add(details, text=t("user_guide_detail_tab"))
 
-        diagram = tk.Canvas(quick, height=210, bg="#f7f9fc", highlightthickness=1, highlightbackground="#d7deea")
+        quick_canvas = tk.Canvas(quick_tab, highlightthickness=0, borderwidth=0)
+        quick_scroll = ttk.Scrollbar(quick_tab, orient=tk.VERTICAL, command=quick_canvas.yview)
+        quick = ttk.Frame(quick_canvas, padding=14)
+        quick_window = quick_canvas.create_window((0, 0), window=quick, anchor="nw")
+        quick.bind("<Configure>", lambda _e: quick_canvas.configure(scrollregion=quick_canvas.bbox("all")))
+        quick_canvas.bind("<Configure>", lambda e: quick_canvas.itemconfigure(quick_window, width=e.width))
+        quick_canvas.configure(yscrollcommand=quick_scroll.set)
+        quick_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        quick_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        bind_mousewheel_to_canvas(
+            guide,
+            quick_canvas,
+            should_scroll=lambda: notebook.index("current") == 0,
+        )
+
+        diagram = tk.Canvas(quick, height=220, bg="#f7f9fc", highlightthickness=1, highlightbackground="#d7deea")
         diagram.pack(fill="x")
         steps = (
             ("1", t("user_guide_step1"), t("user_guide_step1_hint")),
@@ -3884,19 +4084,45 @@ class MPManagerApp:
 
         def draw_diagram(_event=None):
             diagram.delete("all")
-            width = max(diagram.winfo_width(), 760)
-            margin = 70
+            actual_w = diagram.winfo_width()
+            width = max(actual_w if actual_w > 1 else 680, 520)
+            margin = max(44, min(70, int(width * 0.09)))
             gap = (width - margin * 2) / 4
+            label_width = max(76, int(gap) - 10)
             centers = [margin + gap * index for index in range(5)]
             for index in range(4):
-                diagram.create_line(centers[index] + 28, 70, centers[index + 1] - 28, 70, fill="#6b82a6", width=3, arrow=tk.LAST)
+                diagram.create_line(centers[index] + 24, 66, centers[index + 1] - 24, 66, fill="#6b82a6", width=3, arrow=tk.LAST)
             colors = ("#2457a6", "#2457a6", "#176b4d", "#5c3b8c", "#b56a00")
             for center, color, (number, title, subtitle) in zip(centers, colors, steps):
-                diagram.create_oval(center - 28, 42, center + 28, 98, fill=color, outline="")
-                diagram.create_text(center, 70, text=number, fill="white", font=("Segoe UI", 16, "bold"))
-                diagram.create_text(center, 125, text=title, fill="#1f344d", font=("Segoe UI", 9, "bold"))
-                diagram.create_text(center, 148, text=subtitle, fill="#556273", font=("Segoe UI", 8))
-            diagram.create_text(width / 2, 185, text=t("user_guide_diagram_tip"), fill="#33455d", font=("Segoe UI", 9, "italic"))
+                diagram.create_oval(center - 24, 42, center + 24, 90, fill=color, outline="")
+                diagram.create_text(center, 66, text=number, fill="white", font=("Segoe UI", 14, "bold"))
+                diagram.create_text(
+                    center,
+                    118,
+                    text=title,
+                    fill="#1f344d",
+                    font=("Segoe UI", 9, "bold"),
+                    width=label_width,
+                    justify="center",
+                )
+                diagram.create_text(
+                    center,
+                    150,
+                    text=subtitle,
+                    fill="#556273",
+                    font=("Segoe UI", 8),
+                    width=label_width,
+                    justify="center",
+                )
+            diagram.create_text(
+                width / 2,
+                194,
+                text=t("user_guide_diagram_tip"),
+                fill="#33455d",
+                font=("Segoe UI", 9, "italic"),
+                width=max(240, int(width) - 24),
+                justify="center",
+            )
 
         diagram.bind("<Configure>", draw_diagram)
 
@@ -3908,17 +4134,34 @@ class MPManagerApp:
             ("#fff1cf", "#855b00", t("user_guide_yellow_title"), t("user_guide_yellow_desc")),
             ("#fde4e1", "#9b2c24", t("user_guide_red_title"), t("user_guide_red_desc")),
         )
+        legend_labels = []
         for column, (background, foreground, title, body) in enumerate(legend_items):
             legend.columnconfigure(column, weight=1, uniform="legend")
             card = tk.Frame(legend, bg=background, highlightthickness=1, highlightbackground=foreground)
             card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 0), ipadx=8, ipady=8)
-            tk.Label(card, text=title, bg=background, fg=foreground, font=("Segoe UI", 9, "bold"), wraplength=230, justify="left").pack(anchor="w")
-            tk.Label(card, text=body, bg=background, fg=foreground, font=("Segoe UI", 8), wraplength=230, justify="left").pack(anchor="w", pady=(4, 0))
+            lbl_title = tk.Label(card, text=title, bg=background, fg=foreground, font=("Segoe UI", 9, "bold"), wraplength=200, justify="left")
+            lbl_title.pack(anchor="w")
+            lbl_body = tk.Label(card, text=body, bg=background, fg=foreground, font=("Segoe UI", 8), wraplength=200, justify="left")
+            lbl_body.pack(anchor="w", pady=(4, 0))
+            legend_labels.extend((lbl_title, lbl_body))
+
+        def _resize_legend_wrap(event):
+            if event.widget is not legend or event.width <= 1:
+                return
+            wrap = max(120, (event.width // 3) - 34)
+            for lbl in legend_labels:
+                if lbl.winfo_exists() and abs(int(float(lbl.cget("wraplength") or 0)) - wrap) >= 2:
+                    lbl.configure(wraplength=wrap)
+
+        legend.bind("<Configure>", _resize_legend_wrap, add="+")
 
         tip = tk.Frame(quick, bg="#e8f1ff", highlightthickness=1, highlightbackground="#6b82a6")
         tip.pack(fill="x", pady=(14, 0), ipady=8)
-        tk.Label(tip, text=t("user_guide_safety_tip_title"), bg="#e8f1ff", fg="#2457a6", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=10)
-        tk.Label(tip, text=t("user_guide_safety_tip_body"), bg="#e8f1ff", fg="#2457a6", font=("Segoe UI", 9)).pack(anchor="w", padx=10, pady=(2, 0))
+        tip_title = tk.Label(tip, text=t("user_guide_safety_tip_title"), bg="#e8f1ff", fg="#2457a6", font=("Segoe UI", 9, "bold"), justify="left", wraplength=760)
+        tip_title.pack(anchor="w", padx=10)
+        tip_body = tk.Label(tip, text=t("user_guide_safety_tip_body"), bg="#e8f1ff", fg="#2457a6", font=("Segoe UI", 9), justify="left", wraplength=760)
+        tip_body.pack(anchor="w", padx=10, pady=(2, 0))
+        bind_dynamic_wraplength(tip, (tip_title, tip_body), padding=24, min_wrap=240)
 
         search_bar = ttk.Frame(details)
         search_bar.pack(fill="x", pady=(0, 8))
@@ -3956,8 +4199,7 @@ class MPManagerApp:
 
         search_var.trace_add("write", refresh_search)
         refresh_search()
-
-        ttk.Button(frame, text=t("user_guide_close_btn"), command=close_guide).pack(anchor="e", pady=(10, 0))
+        place_window_in_work_area(guide, 920, 680, parent=self.root, min_width=700, min_height=460)
 
     def open_run_history(self):
         if self._focus_existing_editor("_run_history_window"):
@@ -3965,8 +4207,8 @@ class MPManagerApp:
         history_root = self._project_paths().history_root
         dialog = tk.Toplevel(self.root)
         dialog.title(t("run_history_dialog_title"))
-        dialog.geometry("1180x620")
         dialog.transient(self.root)
+        enable_window_minmax_buttons(dialog)
         dialog.lift()
         dialog.focus_force()
         self._register_singleton_editor("_run_history_window", dialog)
@@ -3988,15 +4230,22 @@ class MPManagerApp:
         item_var = tk.StringVar()
         date_var = tk.StringVar()
         filters = ttk.Frame(frame)
-        filters.pack(fill=tk.X, pady=(0, 8))
-        for index, (label, variable, width) in enumerate((
-            (t("history_filter_fiscal_year"), fiscal_var, 10),
-            (t("history_filter_status"), status_var, 18),
-            (t("history_filter_cc"), cc_var, 16),
-            (t("history_filter_item"), item_var, 18),
-            (t("history_filter_date"), date_var, 16),
-        )):
-            ttk.Label(filters, text=label).grid(row=0, column=index * 2, sticky="w", padx=(0 if index == 0 else 8, 3))
+        filters.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
+        filter_specs = (
+            (0, 0, t("history_filter_fiscal_year"), fiscal_var, 10),
+            (0, 2, t("history_filter_status"), status_var, 18),
+            (0, 4, t("history_filter_cc"), cc_var, 16),
+            (1, 0, t("history_filter_item"), item_var, 18),
+            (1, 2, t("history_filter_date"), date_var, 16),
+        )
+        for row_idx, col_idx, label, variable, width in filter_specs:
+            ttk.Label(filters, text=label).grid(
+                row=row_idx,
+                column=col_idx,
+                sticky="w",
+                padx=(0 if col_idx == 0 else 10, 4),
+                pady=(0 if row_idx == 0 else 6, 0),
+            )
             if label == t("history_filter_status"):
                 widget = ttk.Combobox(
                     filters,
@@ -4007,15 +4256,35 @@ class MPManagerApp:
                 )
             else:
                 widget = ttk.Entry(filters, textvariable=variable, width=width)
-            widget.grid(row=0, column=index * 2 + 1, sticky="w")
+            widget.grid(row=row_idx, column=col_idx + 1, sticky="w", pady=(0 if row_idx == 0 else 6, 0))
+
+        note_lbl = ttk.Label(frame, text=t("history_note"), justify="left", wraplength=1080)
+        note_lbl.pack(side=tk.BOTTOM, anchor="w", fill=tk.X, pady=(6, 0))
+        bind_dynamic_wraplength(frame, (note_lbl,), padding=24, min_wrap=280)
+
+        actions = ttk.Frame(frame)
+        actions.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+
+        table_frame = ttk.Frame(frame)
+        table_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         columns = ("run_id", "status", "started_at", "finished_at", "selected_cost_center", "output_path", "error_summary")
-        table = ttk.Treeview(frame, columns=columns, show="headings")
+        table = ttk.Treeview(table_frame, columns=columns, show="headings")
         widths = {"run_id": 170, "status": 170, "started_at": 150, "finished_at": 150, "selected_cost_center": 120, "output_path": 210, "error_summary": 260}
         labels = {"run_id": t("history_col_run_id"), "status": t("history_col_status"), "started_at": t("history_col_started"), "finished_at": t("history_col_finished"), "selected_cost_center": t("history_col_cc"), "output_path": t("history_col_output"), "error_summary": t("history_col_error")}
         for column in columns:
             table.heading(column, text=labels[column])
-            table.column(column, width=widths[column], stretch=True)
-        table.pack(fill=tk.BOTH, expand=True)
+            table.column(column, width=widths[column], minwidth=60, stretch=False)
+        if isinstance(table_frame, tk.Misc) and hasattr(table, "grid") and hasattr(table, "yview"):
+            y_scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=table.yview)
+            x_scroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=table.xview)
+            table.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+            table.grid(row=0, column=0, sticky="nsew")
+            y_scroll.grid(row=0, column=1, sticky="ns")
+            x_scroll.grid(row=1, column=0, sticky="ew")
+            table_frame.rowconfigure(0, weight=1)
+            table_frame.columnconfigure(0, weight=1)
+        else:
+            table.pack(fill=tk.BOTH, expand=True)
         selected_rows: dict[str, dict[str, object]] = {}
 
         assistant_button = None
@@ -4168,23 +4437,21 @@ class MPManagerApp:
                 )
 
         filter_button = ttk.Button(filters, text=t("btn_filter"), command=refresh)
-        filter_button.grid(row=0, column=10, padx=(12, 0))
-        actions = ttk.Frame(frame)
-        actions.pack(fill=tk.X, pady=(8, 0))
-        ttk.Button(actions, text=t("btn_open_output"), command=open_output).pack(side=tk.LEFT)
-        ttk.Button(actions, text=t("btn_open_preflight"), command=lambda: open_run_file(os.path.join("reports", "preflight_report.md"))).pack(side=tk.LEFT, padx=6)
-        ttk.Button(actions, text=t("btn_open_uniform_log"), command=lambda: open_run_file("run.db")).pack(side=tk.LEFT)
-        ttk.Button(actions, text=t("btn_open_asset_log"), command=lambda: open_run_file("run.db")).pack(side=tk.LEFT, padx=6)
-        ttk.Button(actions, text=t("btn_open_run_db"), command=lambda: open_run_file("run.db")).pack(side=tk.LEFT)
+        filter_button.grid(row=1, column=4, columnspan=2, sticky="w", padx=(10, 0), pady=(6, 0))
+        ttk.Button(actions, text=t("btn_open_output"), command=open_output).grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Button(actions, text=t("btn_open_preflight"), command=lambda: open_run_file(os.path.join("reports", "preflight_report.md"))).grid(row=0, column=1, sticky="w", padx=(0, 6))
+        ttk.Button(actions, text=t("btn_open_uniform_log"), command=lambda: open_run_file("run.db")).grid(row=0, column=2, sticky="w", padx=(0, 6))
+        ttk.Button(actions, text=t("btn_open_asset_log"), command=lambda: open_run_file("run.db")).grid(row=1, column=0, sticky="w", padx=(0, 6), pady=(6, 0))
+        ttk.Button(actions, text=t("btn_open_run_db"), command=lambda: open_run_file("run.db")).grid(row=1, column=1, sticky="w", padx=(0, 6), pady=(6, 0))
         assistant_button = ttk.Button(
             actions,
             text=t("operations_assistant_btn"),
             command=open_operations_assistant,
             state=tk.DISABLED,
         )
-        assistant_button.pack(side=tk.LEFT, padx=6)
+        assistant_button.grid(row=1, column=2, sticky="w", pady=(6, 0))
         refresh()
-        ttk.Label(frame, text=t("history_note")).pack(anchor="w", pady=(8, 0))
+        place_window_in_work_area(dialog, 1180, 620, parent=self.root, min_width=760, min_height=440)
 
     def open_headcount_editor(self):
         if self._focus_existing_editor("_legacy_headcount_editor"):
@@ -4200,8 +4467,8 @@ class MPManagerApp:
 
         editor = tk.Toplevel(self.root)
         editor.title(t("manual_headcount_title"))
-        editor.geometry("1020x600")
         editor.transient(self.root)
+        enable_window_minmax_buttons(editor)
         editor.lift()
         editor.focus_force()
         close_editor = self._register_singleton_editor("_legacy_headcount_editor", editor)
@@ -4248,12 +4515,14 @@ class MPManagerApp:
             ("description", 470, "w", t("event_col_desc")),
         ]:
             tree.heading(col, text=text)
-            tree.column(col, width=width, anchor=anchor)
+            tree.column(col, width=width, minwidth=60, anchor=anchor, stretch=False)
         tree.grid(row=5, column=0, columnspan=6, sticky="nsew", pady=(10, 0))
 
         scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
+        h_scroll = ttk.Scrollbar(frame, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscrollcommand=scroll.set, xscrollcommand=h_scroll.set)
         scroll.grid(row=5, column=6, sticky="ns", pady=(10, 0))
+        h_scroll.grid(row=6, column=0, columnspan=6, sticky="ew")
 
         frame.rowconfigure(5, weight=1)
         frame.columnconfigure(5, weight=1)
@@ -4300,7 +4569,8 @@ class MPManagerApp:
             if not cc_code or not period:
                 messagebox.showerror(
                     t("missing_info_title"),
-                    t("missing_info_msg")
+                    t("missing_info_msg"),
+                    parent=editor,
                 )
                 return
             try:
@@ -4310,7 +4580,8 @@ class MPManagerApp:
             except Exception:
                 messagebox.showerror(
                     t("invalid_numeric_title"),
-                    t("invalid_numeric_msg")
+                    t("invalid_numeric_msg"),
+                    parent=editor,
                 )
                 return
             selected = tree.selection()
@@ -4378,6 +4649,7 @@ class MPManagerApp:
             messagebox.showinfo(
                 t("save_success_title"),
                 t("manual_hc_save_success_msg", rows=len(rows), inserted=result.get("inserted", 0), errors=result.get("errors", 0)),
+                parent=editor,
             )
 
         btn = ttk.Frame(frame)
@@ -4389,8 +4661,9 @@ class MPManagerApp:
 
         tree.bind("<<TreeviewSelect>>", on_select)
         load_rows()
+        place_window_in_work_area(editor, 1020, 600, parent=self.root, min_width=680, min_height=420)
 
-    def _focus_existing_editor(self, attribute_name: str) -> bool:
+    def _focus_existing_editor(self, attribute_name: str, *, parent: tk.Misc | None = None) -> bool:
         """Raise a still-open editor instead of creating a conflicting copy."""
         editor = getattr(self, attribute_name, None)
         if editor is None:
@@ -4400,7 +4673,8 @@ class MPManagerApp:
                 setattr(self, attribute_name, None)
                 return False
             editor.deiconify()
-            editor.transient(self.root)
+            editor.transient(parent if parent is not None else self.root)
+            enable_window_minmax_buttons(editor)
             editor.lift()
             editor.focus_force()
             return True
@@ -4408,7 +4682,13 @@ class MPManagerApp:
             setattr(self, attribute_name, None)
             return False
 
-    def _register_singleton_editor(self, attribute_name: str, editor: tk.Toplevel):
+    def _register_singleton_editor(
+        self,
+        attribute_name: str,
+        editor: tk.Toplevel,
+        *,
+        preserve_protocol: bool = False,
+    ):
         """Remember an editor and release its slot whether it closes normally or externally."""
         setattr(self, attribute_name, editor)
 
@@ -4422,7 +4702,8 @@ class MPManagerApp:
             if event.widget is editor and getattr(self, attribute_name, None) is editor:
                 setattr(self, attribute_name, None)
 
-        editor.protocol("WM_DELETE_WINDOW", close_editor)
+        if not preserve_protocol:
+            editor.protocol("WM_DELETE_WINDOW", close_editor)
         editor.bind("<Destroy>", clear_reference, add="+")
         return close_editor
 
@@ -4437,14 +4718,9 @@ class MPManagerApp:
         fy_periods = set(get_fy_months(fiscal_year))
         editor = tk.Toplevel(self.root)
         editor.title(t("headcount_editor_title"))
-        screen_w = editor.winfo_screenwidth()
-        screen_h = editor.winfo_screenheight()
-        target_w = min(1180, max(640, screen_w - 60))
-        target_h = min(800, max(420, screen_h - 100))
-        target_w = min(target_w, max(300, screen_w - 20))
-        target_h = min(target_h, max(300, screen_h - 40))
-        editor.geometry(f"{target_w}x{target_h}")
-        editor.minsize(min(700, target_w), min(380, target_h))
+        editor.transient(self.root)
+        enable_window_minmax_buttons(editor)
+        place_window_in_work_area(editor, 1180, 760, parent=self.root, min_width=700, min_height=380)
         editor.lift()
         editor.focus_force()
         self._headcount_editor_v2 = editor
@@ -4477,9 +4753,11 @@ class MPManagerApp:
 
         canvas = tk.Canvas(main_shell, highlightthickness=0, borderwidth=0)
         v_scrollbar = ttk.Scrollbar(main_shell, orient=tk.VERTICAL, command=canvas.yview)
-        canvas.configure(yscrollcommand=v_scrollbar.set)
+        h_scrollbar = ttk.Scrollbar(main_shell, orient=tk.HORIZONTAL, command=canvas.xview)
+        canvas.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
         canvas.grid(row=0, column=0, sticky="nsew")
         v_scrollbar.grid(row=0, column=1, sticky="ns")
+        h_scrollbar.grid(row=1, column=0, sticky="ew")
 
         frame = ttk.Frame(canvas, padding=10)
         window_id = canvas.create_window((0, 0), window=frame, anchor="nw")
@@ -4498,18 +4776,12 @@ class MPManagerApp:
         frame.bind("<Configure>", refresh_scroll_region)
         canvas.bind("<Configure>", resize_content_width)
         canvas.after_idle(lambda: canvas.yview_moveto(0.0))
-
-        def scroll_content(event):
-            try:
-                if canvas.winfo_exists():
-                    canvas.yview_scroll(int(-event.delta / 120), "units")
-            except Exception:
-                pass
-
-        editor.bind("<MouseWheel>", scroll_content)
-        canvas.bind("<MouseWheel>", scroll_content)
-        frame.bind("<MouseWheel>", scroll_content)
-        ttk.Label(frame, text=t("hc_v2_instruction"), font=("Segoe UI",9,"italic")).pack(anchor="w")
+        bind_mousewheel_to_canvas(editor, canvas)
+        hc_instruction_lbl = ttk.Label(
+            frame, text=t("hc_v2_instruction"), font=("Segoe UI", 9, "italic"), justify="left", wraplength=1060
+        )
+        hc_instruction_lbl.pack(anchor="w", fill="x")
+        bind_dynamic_wraplength(canvas, (hc_instruction_lbl,), padding=28, min_wrap=280)
         top = ttk.Frame(frame); top.pack(fill="x", pady=8)
         ttk.Label(top,text=t("hc_v2_cc_label")).pack(side="left")
         cc_var=tk.StringVar(); cc_combo=ttk.Combobox(top,textvariable=cc_var,values=self._get_cc_choices(),width=42,state="readonly"); cc_combo.pack(side="left",padx=6)
@@ -4750,10 +5022,12 @@ class MPManagerApp:
                     {period: (t("hc_val_month_label", month=int(period[-2:])) if period in fy_periods else t("hc_val_baseline_label", period=period)) for period in periods},
                 )
                 if headcount_errors:
-                    messagebox.showerror(t("invalid_data_title"), format_headcount_save_errors(headcount_errors))
+                    messagebox.showerror(
+                        t("invalid_data_title"), format_headcount_save_errors(headcount_errors), parent=editor
+                    )
                     return
             except ValueError as exc:
-                messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc))
+                messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc), parent=editor)
                 return
             conn=get_connection(self._manual_input_store(fiscal_year)); create_schema(conn)
             try:
@@ -4778,11 +5052,11 @@ class MPManagerApp:
                     save_manual_g6_to_g5_transitions(conn,fiscal_year,cc,{p: v["g6_to_g5"].get() for p, v in month_vars.items() if p in fy_periods})
             except ValueError as exc:
                 conn.rollback()
-                messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc))
+                messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc), parent=editor)
                 return
             finally:
                 conn.close()
-            messagebox.showinfo(t("save_success_title"), t("headcount_save_success_msg"))
+            messagebox.showinfo(t("save_success_title"), t("headcount_save_success_msg"), parent=editor)
 
         cc_combo.bind("<<ComboboxSelected>>",load_cc)
         if cc_combo["values"]:
@@ -4804,8 +5078,8 @@ class MPManagerApp:
 
         editor = tk.Toplevel(self.root)
         editor.title(t("event_driver_title"))
-        editor.geometry("1260x760")
         editor.transient(self.root)
+        enable_window_minmax_buttons(editor)
         editor.lift()
         editor.focus_force()
         close_editor = self._register_singleton_editor("_event_driver_editor", editor)
@@ -4813,32 +5087,55 @@ class MPManagerApp:
         frame = ttk.Frame(editor, padding=10)
         frame.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(frame, text=t("event_file_path_label", path=csv_path), font=("Segoe UI", 9, "italic")).grid(
-            row=0, column=0, columnspan=8, sticky="w"
-        )
-        ttk.Label(
-            frame,
-            text=t("event_instruction"),
-            wraplength=1180,
-        ).grid(row=1, column=0, columnspan=8, sticky="w", pady=(4, 6))
+        top_section = ttk.Frame(frame)
+        top_section.pack(side=tk.TOP, fill=tk.X)
 
-        guide = ttk.LabelFrame(frame, text=t("event_guide_frame_title"))
-        guide.grid(row=2, column=0, columnspan=8, sticky="ew", pady=(0, 10))
+        event_path_lbl = ttk.Label(
+            top_section,
+            text=t("event_file_path_label", path=csv_path),
+            font=("Segoe UI", 9, "italic"),
+            justify="left",
+            wraplength=1120,
+        )
+        event_path_lbl.pack(anchor="w", fill="x")
+        event_instr_lbl = ttk.Label(
+            top_section,
+            text=t("event_instruction"),
+            wraplength=1120,
+            justify="left",
+        )
+        event_instr_lbl.pack(anchor="w", fill="x", pady=(4, 6))
+
+        guide = ttk.LabelFrame(top_section, text=t("event_guide_frame_title"))
+        guide.pack(fill="x", pady=(0, 4))
         guide.columnconfigure(0, weight=1)
-        ttk.Label(
+        guide_text_lbl = ttk.Label(
             guide,
             text=t("event_guide_text"),
-            wraplength=1160,
-        ).grid(row=0, column=0, sticky="w", padx=8, pady=(6, 2))
-        event_help_var = tk.StringVar(
-            value=t("event_default_help")
+            wraplength=1100,
+            justify="left",
         )
-        ttk.Label(
+        guide_text_lbl.grid(row=0, column=0, sticky="w", padx=8, pady=(6, 2))
+        event_help_var = tk.StringVar(
+            master=editor,
+            value=t("event_default_help"),
+        )
+        guide_help_lbl = ttk.Label(
             guide,
             textvariable=event_help_var,
             foreground="#7a3f00",
-            wraplength=1160,
-        ).grid(row=1, column=0, sticky="w", padx=8, pady=(0, 6))
+            wraplength=1100,
+            justify="left",
+        )
+        guide_help_lbl.grid(row=1, column=0, sticky="w", padx=8, pady=(0, 6))
+        bind_dynamic_wraplength(
+            frame, (event_path_lbl, event_instr_lbl, guide_text_lbl, guide_help_lbl), padding=38, min_wrap=320
+        )
+
+        form_frame = ttk.Frame(top_section)
+        form_frame.pack(fill="x")
+        for input_col in (1, 3, 5):
+            form_frame.columnconfigure(input_col, weight=1)
 
         cc_var = tk.StringVar()
         period_var = tk.StringVar()
@@ -4904,40 +5201,49 @@ class MPManagerApp:
             t("event_name_other"),
         ]
 
-        def add_label_entry(row, column, label, variable, width=18, values=None):
-            ttk.Label(frame, text=label).grid(row=row, column=column, sticky="w", padx=(0, 4), pady=3)
+        def add_label_entry(row, column, label, variable, width=16, values=None, columnspan=1):
+            ttk.Label(form_frame, text=label).grid(row=row, column=column, sticky="w", padx=(0, 4), pady=2)
             if values is None:
-                widget = ttk.Entry(frame, textvariable=variable, width=width)
+                widget = ttk.Entry(form_frame, textvariable=variable, width=width)
             else:
-                widget = ttk.Combobox(frame, textvariable=variable, values=values, width=width, state="readonly")
-            widget.grid(row=row, column=column + 1, sticky="w", padx=(0, 12), pady=3)
+                widget = ttk.Combobox(form_frame, textvariable=variable, values=values, width=width, state="readonly")
+            pad_right = 0 if (column + columnspan) >= 5 else 10
+            widget.grid(row=row, column=column + 1, columnspan=columnspan, sticky="ew", padx=(0, pad_right), pady=2)
             return widget
 
-        add_label_entry(3, 0, t("event_label_cc"), cc_var, width=38, values=cc_choices)
-        add_label_entry(3, 2, t("event_label_period"), period_var, width=12, values=periods)
-        event_combo = add_label_entry(3, 4, t("event_label_event"), event_var, width=28, values=event_choices)
+        # Arrange inputs as 3 label/field pairs per row so min_width=860 fits vi/en/ja without clipping.
+        add_label_entry(0, 0, t("event_label_cc"), cc_var, width=22, values=cc_choices)
+        add_label_entry(0, 2, t("event_label_period"), period_var, width=11, values=periods)
+        event_combo = add_label_entry(0, 4, t("event_label_event"), event_var, width=20, values=event_choices)
         add_label_entry(
-            3,
-            6,
+            1,
+            0,
             t("event_label_input_method"),
             event_type_var,
-            width=24,
+            width=18,
             values=list(event_type_display_to_value),
         )
-        add_label_entry(4, 0, t("event_label_count"), count_var, width=16)
-        add_label_entry(4, 2, t("event_label_unit_price"), unit_price_var, width=16)
-        add_label_entry(4, 4, t("event_label_unit_price_key"), unit_price_key_var, width=24)
-        add_label_entry(4, 6, t("event_label_direct_amount"), amount_var, width=18)
-        add_label_entry(5, 0, t("event_label_bus_expat"), bus_expat_people_var, width=16)
-        add_label_entry(5, 2, t("event_label_bus_vn"), bus_vietnamese_people_var, width=16)
-        add_label_entry(6, 0, t("event_label_account"), account_var, width=16)
-        add_label_entry(6, 2, t("event_label_account_jp"), account_jp_name_var, width=18)
-        add_label_entry(6, 4, t("event_label_form_row"), form_row_var, width=12)
-        ttk.Label(frame, text=t("event_label_note")).grid(row=6, column=6, sticky="w", padx=(0, 4), pady=3)
-        ttk.Entry(frame, textvariable=desc_var, width=32).grid(row=6, column=7, sticky="w", pady=3)
+        add_label_entry(1, 2, t("event_label_count"), count_var, width=12)
+        add_label_entry(1, 4, t("event_label_unit_price"), unit_price_var, width=12)
+        add_label_entry(2, 0, t("event_label_unit_price_key"), unit_price_key_var, width=18)
+        add_label_entry(2, 2, t("event_label_direct_amount"), amount_var, width=14)
+        add_label_entry(2, 4, t("event_label_bus_expat"), bus_expat_people_var, width=12)
+        add_label_entry(3, 0, t("event_label_bus_vn"), bus_vietnamese_people_var, width=12)
+        add_label_entry(3, 2, t("event_label_account"), account_var, width=12)
+        add_label_entry(3, 4, t("event_label_account_jp"), account_jp_name_var, width=14)
+        add_label_entry(4, 0, t("event_label_form_row"), form_row_var, width=10)
+        add_label_entry(4, 2, t("event_label_note"), desc_var, width=28, columnspan=3)
+
+        button_row = ttk.Frame(frame)
+        button_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(8, 0))
+
+        tree_frame = ttk.Frame(frame)
+        tree_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(4, 0))
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
 
         columns = tuple(TEMPLATE_COLUMNS)
-        tree = ttk.Treeview(frame, columns=columns, show="headings", height=20)
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=10)
         headings = [
             ("cc_code", 105, t("event_col_cc")),
             ("period", 80, t("event_col_period")),
@@ -4962,15 +5268,21 @@ class MPManagerApp:
             ("description", 180, t("event_col_desc")),
             ("note", 220, t("event_col_note")),
         ]
+        configured_cols: set[str] = set()
         for col, width, text in headings:
             tree.heading(col, text=text)
-            tree.column(col, width=width, anchor="w")
-        tree.grid(row=12, column=0, columnspan=8, sticky="nsew", pady=(12, 0))
-        scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
-        tree.configure(yscrollcommand=scroll.set)
-        scroll.grid(row=8, column=8, sticky="ns", pady=(12, 0))
-        frame.rowconfigure(8, weight=1)
-        frame.columnconfigure(7, weight=1)
+            tree.column(col, width=width, minwidth=55, anchor="w", stretch=False)
+            configured_cols.add(col)
+        for col in columns:
+            if col not in configured_cols:
+                tree.heading(col, text=col)
+                tree.column(col, width=120, minwidth=55, anchor="w", stretch=False)
+        scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=tree.yview)
+        h_scroll = ttk.Scrollbar(tree_frame, orient=tk.HORIZONTAL, command=tree.xview)
+        tree.configure(yscrollcommand=scroll.set, xscrollcommand=h_scroll.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        h_scroll.grid(row=1, column=0, sticky="ew")
 
         def parse_cc_code(text: str) -> str:
             raw = (text or "").strip()
@@ -5066,7 +5378,7 @@ class MPManagerApp:
                 if not ((count and (unit_price or unit_price_key)) or amount_vnd):
                     raise ValueError(t("event_err_pricing_required"))
             except Exception as exc:
-                messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc))
+                messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc), parent=editor)
                 return
 
             row_data = {col: "" for col in columns}
@@ -5136,14 +5448,12 @@ class MPManagerApp:
                 rows.append(row)
             self._write_csv_rows(csv_path, columns, rows)
             self.log(t("event_saved_log", count=len(rows), path=csv_path))
-            messagebox.showinfo(t("save_success_title"), t("event_save_success_msg", count=len(rows)))
+            messagebox.showinfo(t("save_success_title"), t("event_save_success_msg", count=len(rows)), parent=editor)
 
-        button_row = ttk.Frame(frame)
-        button_row.grid(row=9, column=0, columnspan=8, sticky="w", pady=(10, 0))
-        ttk.Button(button_row, text=t("btn_add_update"), command=add_or_update).grid(row=0, column=0, padx=(0, 6))
-        ttk.Button(button_row, text=t("btn_delete_selected"), command=remove_selected).grid(row=0, column=1, padx=(0, 6))
-        ttk.Button(button_row, text=t("btn_save_file"), command=save_file).grid(row=0, column=2, padx=(0, 6))
-        ttk.Button(button_row, text=t("btn_close"), command=close_editor).grid(row=0, column=3, padx=(0, 6))
+        ttk.Button(button_row, text=t("btn_add_update"), command=add_or_update).pack(side="left", padx=(0, 6))
+        ttk.Button(button_row, text=t("btn_delete_selected"), command=remove_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(button_row, text=t("btn_save_file"), style="Primary.TButton", command=save_file).pack(side="left", padx=(0, 6))
+        ttk.Button(button_row, text=t("btn_close"), command=close_editor).pack(side="right")
 
         def refresh_event_help(*_args):
             selected = event_var.get().strip()
@@ -5159,6 +5469,7 @@ class MPManagerApp:
         event_combo.bind("<<ComboboxSelected>>", refresh_event_help)
         tree.bind("<<TreeviewSelect>>", on_select)
         load_rows()
+        place_window_in_work_area(editor, 1220, 680, parent=self.root, min_width=860, min_height=520)
 
     def _parse_selected_cc_codes(self) -> tuple[str, ...]:
         selected = list(getattr(self, "_selected_cc_values", []))
@@ -5685,10 +5996,18 @@ class MPManagerApp:
             conn.close()
 
     def _open_baseline_recovery_dialog(self, fiscal_year, target_cc, missing_ccs, run_database=None):
-        dialog=tk.Toplevel(self.root); dialog.title(t("baseline_missing_title")); dialog.geometry("680x300"); dialog.transient(self.root); dialog.grab_set()
-        ttk.Label(dialog,text=t("baseline_missing_title"),font=("Segoe UI",15,"bold")).pack(anchor="w",padx=18,pady=(18,6))
-        preview=", ".join(missing_ccs[:12])+("…" if len(missing_ccs)>12 else "")
-        ttk.Label(dialog,text=t("baseline_missing_desc", ccs=preview),wraplength=640,justify="left").pack(anchor="w",padx=18)
+        dialog = tk.Toplevel(self.root)
+        dialog.title(t("baseline_missing_title"))
+        dialog.transient(self.root)
+        ttk.Label(dialog, text=t("baseline_missing_title"), font=("Segoe UI", 15, "bold")).pack(
+            anchor="w", padx=18, pady=(18, 6)
+        )
+        preview = ", ".join(missing_ccs[:12]) + ("…" if len(missing_ccs) > 12 else "")
+        desc_lbl = ttk.Label(
+            dialog, text=t("baseline_missing_desc", ccs=preview), wraplength=640, justify="left"
+        )
+        desc_lbl.pack(anchor="w", fill="x", padx=18)
+        bind_dynamic_wraplength(dialog, (desc_lbl,), padding=36, min_wrap=280)
         def use_april():
             try:
                 if run_database:
@@ -5718,11 +6037,17 @@ class MPManagerApp:
                 if selected:self.root.after(100,lambda:self.open_headcount_editor_v2(selected))
                 else:self.open_headcount_editor_v2()
             else:self.open_headcount_editor_v2()
-        buttons=ttk.Frame(dialog); buttons.pack(fill="x",padx=18,pady=22)
-        ttk.Button(buttons,text=t("baseline_option_use_april"),command=use_april).pack(fill="x",pady=3)
-        ttk.Button(buttons,text=t("baseline_option_manual"),command=manual).pack(fill="x",pady=3)
-        ttk.Button(buttons,text=t("baseline_option_cancel"),command=dialog.destroy).pack(fill="x",pady=3)
-        dialog.protocol("WM_DELETE_WINDOW",dialog.destroy)
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill="x", padx=18, pady=(16, 18))
+        ttk.Button(buttons, text=t("baseline_option_use_april"), command=use_april).pack(fill="x", pady=3)
+        ttk.Button(buttons, text=t("baseline_option_manual"), command=manual).pack(fill="x", pady=3)
+        ttk.Button(buttons, text=t("baseline_option_cancel"), command=dialog.destroy).pack(fill="x", pady=3)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        place_window_in_work_area(
+            dialog, 680, 300, parent=self.root, min_width=460, min_height=240, fit_content=True
+        )
+        transfer_modal_grab(dialog, force=True)
 
     def _open_path(self, path: str) -> None:
         if not path or not os.path.exists(path):
