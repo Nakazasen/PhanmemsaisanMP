@@ -461,7 +461,28 @@ class TestCagentChatGuidance(unittest.TestCase):
         cleaned = _clean_cagent_text(raw)
         self.assertEqual(cleaned, "Dựa trên thông tin được cung cấp, MP2027 là hệ thống phân bổ chi phí Master Plan.")
 
+    def _make_valid_session_file(self) -> tuple[str, "Path"]:
+        import tempfile
+        from pathlib import Path
+        import time
+        from src.services.cagent_session import CAgentAuthTokens, save_session
+
+        tmp_dir = tempfile.mkdtemp(prefix="mp2027_cagent_test_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp_dir, ignore_errors=True))
+        session_file = Path(tmp_dir) / "cagent_session.json"
+        save_session(
+            CAgentAuthTokens(
+                access_token="valid-test-access-token",
+                refresh_token="valid-test-refresh-token",
+                username="tester",
+                expires_at=time.time() + 3600.0,
+            ),
+            session_file=session_file,
+        )
+        return "valid-test-access-token", session_file
+
     def test_happy_path_chat_guidance(self) -> None:
+        token, session_file = self._make_valid_session_file()
         captured = {}
 
         def fake_transport(url, headers, body, timeout):
@@ -475,15 +496,18 @@ class TestCagentChatGuidance(unittest.TestCase):
             local_context="Tài liệu phân bổ MP2027.",
             language="vi",
             transport=fake_transport,
+            session_file=session_file,
         )
         self.assertEqual(res.status, "ready")
         self.assertEqual(res.provider_label, "C-Agent (KDTVN AI)")
         self.assertEqual(res.answer, "Quy trình phân bổ chi phí gồm 4 bước.")
         self.assertEqual(captured["url"], DEFAULT_CAGENT_PREDICTION_URL)
+        self.assertEqual(captured["headers"].get("Authorization"), f"Bearer {token}")
         self.assertIn("Tài liệu phân bổ MP2027", captured["body"]["question"])
         self.assertIn("Quy trình phân bổ thế nào?", captured["body"]["question"])
 
     def test_chat_guidance_with_chat_id_and_history(self) -> None:
+        _token, session_file = self._make_valid_session_file()
         captured = {}
 
         def fake_transport(url, headers, body, timeout):
@@ -502,6 +526,7 @@ class TestCagentChatGuidance(unittest.TestCase):
             chat_id="session-xyz-123",
             history=history,
             transport=fake_transport,
+            session_file=session_file,
         )
         self.assertEqual(res.status, "ready")
         self.assertEqual(captured["body"]["chatId"], "session-xyz-123")
@@ -514,18 +539,27 @@ class TestCagentChatGuidance(unittest.TestCase):
         self.assertEqual(res.status, "unavailable")
 
     def test_timeout_handling(self) -> None:
+        _token, session_file = self._make_valid_session_file()
+
         def fake_transport(*args):
             raise TimeoutError("timeout")
 
-        res = request_cagent_chat_guidance("test?", language="vi", transport=fake_transport)
+        res = request_cagent_chat_guidance(
+            "test?", language="vi", transport=fake_transport, session_file=session_file
+        )
         self.assertEqual(res.status, "timed_out")
 
     def test_http_error_handling(self) -> None:
         import urllib.error
+
+        _token, session_file = self._make_valid_session_file()
+
         def fake_transport(*args):
             raise urllib.error.HTTPError("url", 500, "Internal Server Error", {}, None)
 
-        res = request_cagent_chat_guidance("test?", language="vi", transport=fake_transport)
+        res = request_cagent_chat_guidance(
+            "test?", language="vi", transport=fake_transport, session_file=session_file
+        )
         self.assertEqual(res.status, "failed")
 
 

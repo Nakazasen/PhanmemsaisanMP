@@ -9,7 +9,9 @@ Cung cấp OperationsAssistantDialog:
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import queue
 import re
 import threading
 import tkinter as tk
@@ -18,6 +20,14 @@ import unicodedata
 import uuid
 from typing import Any
 
+from urllib.parse import urlparse
+
+from src.services.cagent_session import (
+    CAgentSessionGateway,
+    DEFAULT_CAGENT_BASE_URL,
+    DEFAULT_CAGENT_PREDICTION_URL,
+    MARGIN_SECONDS_BEFORE_REFRESH,
+)
 from src.services.i18n import SUPPORTED_LANGUAGES, translate_for_language
 from src.services.operations_ai_provider import (
     CagentGuidanceResult,
@@ -432,6 +442,8 @@ class OperationsBusinessChatDialog:
         fiscal_year: int | None = None,
         cagent_transport: Any = None,
         ai_provider: str | None = None,
+        cagent_gateway: Any = None,
+        on_cagent_auth_changed: Any = None,
     ) -> None:
         self.parent = parent
         self.language = language
@@ -439,9 +451,21 @@ class OperationsBusinessChatDialog:
         self.history_root = history_root
         self.fiscal_year = fiscal_year
         self.cagent_transport = cagent_transport
+        self._custom_cagent_gateway = cagent_gateway is not None
+        self.cagent_gateway = cagent_gateway if cagent_gateway is not None else CAgentSessionGateway()
+        self.on_cagent_auth_changed = on_cagent_auth_changed
         self._in_progress = False
         self._attached_image = None
         self._attached_photo_image = None
+        self._pending_question: dict[str, Any] | None = None
+        self._refresh_timer_id: str | None = None
+        self._ui_poll_timer_id: str | None = None
+        self._ui_queue: queue.Queue[Any] = queue.Queue()
+        self._login_dialog: Any = None
+        self._auth_offline_mode = False
+        self._probe_in_progress = False
+        self._refresh_in_progress = False
+        self._auth_epoch = 0
         self._placeholder_text = translate_for_language("operations_business_chat_placeholder", self.language)
         self.ai_provider = ai_provider if ai_provider in ("cagent", "gemini_web") else read_ai_provider()
         self._provider_cagent_label = translate_for_language("operations_business_chat_provider_cagent", self.language)
@@ -473,6 +497,8 @@ class OperationsBusinessChatDialog:
         fiscal_year: int | None = None,
         cagent_transport: Any = None,
         ai_provider: str | None = None,
+        cagent_gateway: Any = None,
+        on_cagent_auth_changed: Any = None,
     ) -> OperationsBusinessChatDialog:
         active = _BUSINESS_CHAT_DIALOGS.get(parent)
         if active is not None and active.is_alive():
@@ -484,8 +510,19 @@ class OperationsBusinessChatDialog:
                 active.fiscal_year = fiscal_year
             if cagent_transport is not None:
                 active.cagent_transport = cagent_transport
+            if cagent_gateway is not None:
+                active.cagent_gateway = cagent_gateway
+                active._custom_cagent_gateway = True
+            if on_cagent_auth_changed is not None:
+                active.on_cagent_auth_changed = on_cagent_auth_changed
             if ai_provider is not None:
                 active.ai_provider = ai_provider
+                if hasattr(active, "provider_var"):
+                    active.provider_var.set(
+                        active._provider_cagent_label if ai_provider == "cagent" else active._provider_gemini_label
+                    )
+                active._sync_provider_ui()
+            active._refresh_cagent_status_from_local()
             active.focus()
             active.scroll_to_bottom()
             return active
@@ -497,6 +534,8 @@ class OperationsBusinessChatDialog:
             fiscal_year=fiscal_year,
             cagent_transport=cagent_transport,
             ai_provider=ai_provider,
+            cagent_gateway=cagent_gateway,
+            on_cagent_auth_changed=on_cagent_auth_changed,
         )
         _BUSINESS_CHAT_DIALOGS[parent] = dialog
         dialog.scroll_to_bottom()
@@ -829,7 +868,56 @@ class OperationsBusinessChatDialog:
         self.window.lift()
         self.window.focus_force()
 
+    def _enqueue_ui(self, callback: Any) -> None:
+        """Marshal a callback from a worker thread onto the Tk UI thread without off-thread Tcl calls."""
+        self._ui_queue.put(callback)
+
+    def _drain_ui_queue(self) -> None:
+        self._ui_poll_timer_id = None
+        if not self.is_alive():
+            return
+        while True:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception:
+                pass
+        if self.is_alive():
+            try:
+                self._ui_poll_timer_id = self.window.after(25, self._drain_ui_queue)
+            except Exception:
+                self._ui_poll_timer_id = None
+
+    def _cleanup_auth_resources(self) -> None:
+        for attr in ("_refresh_timer_id", "_ui_poll_timer_id"):
+            timer_id = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if timer_id is not None:
+                try:
+                    self.window.after_cancel(timer_id)
+                except Exception:
+                    pass
+        login_win = getattr(self, "_login_dialog", None)
+        self._login_dialog = None
+        if login_win is not None:
+            try:
+                if login_win.winfo_exists():
+                    login_win.destroy()
+            except Exception:
+                pass
+
+    def _on_window_destroy(self, event: Any) -> None:
+        if getattr(event, "widget", None) is not self.window:
+            return
+        self._cleanup_auth_resources()
+        if _BUSINESS_CHAT_DIALOGS.get(self.parent) is self:
+            _BUSINESS_CHAT_DIALOGS.pop(self.parent, None)
+
     def close(self) -> None:
+        self._cleanup_auth_resources()
         if _BUSINESS_CHAT_DIALOGS.get(self.parent) is self:
             _BUSINESS_CHAT_DIALOGS.pop(self.parent, None)
         if self.is_alive():
@@ -863,7 +951,7 @@ class OperationsBusinessChatDialog:
         self.window.lift()
         self.window.focus_force()
         self.window.protocol("WM_DELETE_WINDOW", self.close)
-        self.window.bind("<Destroy>", lambda event: event.widget is self.window and _BUSINESS_CHAT_DIALOGS.pop(self.parent, None), add="+")
+        self.window.bind("<Destroy>", self._on_window_destroy, add="+")
 
         apply_modern_window_style(self.window)
 
@@ -932,6 +1020,77 @@ class OperationsBusinessChatDialog:
         )
         btn_fy_update.pack(side="right", padx=(8, 0))
 
+        # Thin row 3 inside header for compact C-Agent session status and auth actions.
+        self.cagent_auth_bar = tk.Frame(
+            header,
+            bg="#f8fafc",
+            padx=8,
+            pady=3,
+            highlightbackground="#e2e8f0",
+            highlightthickness=1,
+        )
+        auth_btn_style = {
+            "bg": "#f1f5f9",
+            "fg": "#94a3b8",
+            "disabledforeground": "#94a3b8",
+            "activebackground": "#e2e8f0",
+            "activeforeground": "#0f172a",
+            "bd": 0,
+            "relief": "flat",
+            "highlightthickness": 0,
+            "padx": 7,
+            "pady": 1,
+            "font": ("Segoe UI", 8),
+            "cursor": "arrow",
+            "state": "disabled",
+        }
+        # Pack right-side buttons before the expanding status label so long usernames never clip controls.
+        logout_wrap = tk.Frame(self.cagent_auth_bar, bg="#e2e8f0", padx=1, pady=1)
+        logout_wrap.pack(side="right", padx=(4, 0))
+        self.cagent_logout_btn = tk.Button(
+            logout_wrap,
+            text=translate_for_language("cagent_logout_btn", self.language),
+            command=self._logout_cagent,
+            **auth_btn_style,
+        )
+        self.cagent_logout_btn._border_frame = logout_wrap  # type: ignore[attr-defined]
+        self.cagent_logout_btn.pack()
+        refresh_wrap = tk.Frame(self.cagent_auth_bar, bg="#e2e8f0", padx=1, pady=1)
+        refresh_wrap.pack(side="right", padx=(4, 0))
+        self.cagent_refresh_btn = tk.Button(
+            refresh_wrap,
+            text=translate_for_language("cagent_refresh_btn", self.language),
+            command=lambda: self._trigger_background_refresh(manual=True),
+            **auth_btn_style,
+        )
+        self.cagent_refresh_btn._border_frame = refresh_wrap  # type: ignore[attr-defined]
+        self.cagent_refresh_btn.pack()
+        self.cagent_login_btn = tk.Button(
+            self.cagent_auth_bar,
+            text=translate_for_language("cagent_login_btn", self.language),
+            command=lambda: self.open_cagent_login_dialog(),
+            bg="#0284c7",
+            fg="#ffffff",
+            activebackground="#0369a1",
+            activeforeground="#ffffff",
+            bd=0,
+            highlightthickness=0,
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.cagent_login_btn.pack(side="right", padx=(4, 0))
+        self.cagent_status_label = tk.Label(
+            self.cagent_auth_bar,
+            text="",
+            bg="#f8fafc",
+            fg="#334155",
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.cagent_status_label.pack(side="left", fill="x", expand=True)
+
         border_line = tk.Frame(self.window, bg="#e2e8f0", height=1)
         border_line.pack(side="top", fill="x")
 
@@ -942,7 +1101,43 @@ class OperationsBusinessChatDialog:
         bottom_dock = tk.Frame(body, bg="#f8fafc")
         bottom_dock.pack(side="bottom", fill="x", pady=(6, 0))
 
-        thread_shell = tk.Frame(body, bg="#f8fafc")
+        self.offline_auth_banner = tk.Frame(
+            body,
+            bg="#fef3c7",
+            padx=10,
+            pady=5,
+            highlightbackground="#f59e0b",
+            highlightthickness=1,
+        )
+        self.offline_relogin_btn = tk.Button(
+            self.offline_auth_banner,
+            text=translate_for_language("cagent_relogin_btn", self.language),
+            command=lambda: self.open_cagent_login_dialog(),
+            bg="#b45309",
+            fg="#ffffff",
+            activebackground="#92400e",
+            activeforeground="#ffffff",
+            bd=0,
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.offline_relogin_btn.pack(side="right")
+        self.offline_banner_label = tk.Label(
+            self.offline_auth_banner,
+            text=translate_for_language("cagent_offline_banner", self.language),
+            bg="#fef3c7",
+            fg="#92400e",
+            font=("Segoe UI", 8, "bold"),
+            justify="left",
+            anchor="w",
+            wraplength=440,
+        )
+        self.offline_banner_label.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.thread_shell = tk.Frame(body, bg="#f8fafc")
+        thread_shell = self.thread_shell
         thread_shell.pack(side="top", fill="both", expand=True)
 
         self.message_canvas = tk.Canvas(
@@ -1208,6 +1403,12 @@ class OperationsBusinessChatDialog:
             min_width=640,
             min_height=460,
         )
+        self._refresh_cagent_status_from_local()
+        self._sync_provider_ui()
+        self._ui_poll_timer_id = self.window.after(25, self._drain_ui_queue)
+        if self.ai_provider == "cagent" and self._should_auto_network_probe():
+            self._start_liveness_probe(force=False)
+            self._schedule_proactive_refresh()
         self.question.focus_set()
         self.window.after(100, self.scroll_to_bottom)
 
@@ -1236,7 +1437,7 @@ class OperationsBusinessChatDialog:
             self._attached_image = img
             thumb = img.copy()
             thumb.thumbnail((64, 40))
-            self._attached_photo_image = ImageTk.PhotoImage(thumb)
+            self._attached_photo_image = ImageTk.PhotoImage(thumb, master=self.window)
             self.image_thumbnail_lbl.configure(image=self._attached_photo_image)
             dim_text = f"{img.width}×{img.height}"
             self.image_preview_lbl.configure(
@@ -1373,6 +1574,551 @@ class OperationsBusinessChatDialog:
             pass
         return text_widget
 
+    def _should_auto_network_probe(self) -> bool:
+        if os.environ.get("PYTEST_CURRENT_TEST") and not self._custom_cagent_gateway:
+            return False
+        return True
+
+    def _notify_cagent_auth_changed(self) -> None:
+        callback = getattr(self, "on_cagent_auth_changed", None)
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _set_offline_banner_visible(self, visible: bool) -> None:
+        self._auth_offline_mode = bool(visible)
+        if not self.is_alive() or not hasattr(self, "offline_auth_banner"):
+            return
+        try:
+            if visible and self.ai_provider == "cagent":
+                if not self.offline_auth_banner.winfo_manager():
+                    self.offline_auth_banner.pack(side="top", fill="x", pady=(0, 6), before=self.thread_shell)
+            else:
+                self.offline_auth_banner.pack_forget()
+        except Exception:
+            pass
+
+    def _sync_provider_ui(self) -> None:
+        if not self.is_alive():
+            return
+        try:
+            if self.ai_provider == "cagent":
+                if hasattr(self, "cagent_auth_bar") and not self.cagent_auth_bar.winfo_manager():
+                    self.cagent_auth_bar.pack(fill="x", pady=(6, 0))
+                if hasattr(self, "gemini_disclosure_label"):
+                    self.gemini_disclosure_label.pack_forget()
+                self._set_offline_banner_visible(self._auth_offline_mode)
+            else:
+                if hasattr(self, "cagent_auth_bar"):
+                    self.cagent_auth_bar.pack_forget()
+                if hasattr(self, "offline_auth_banner"):
+                    self.offline_auth_banner.pack_forget()
+                if hasattr(self, "gemini_disclosure_label") and not self.gemini_disclosure_label.winfo_manager():
+                    self.gemini_disclosure_label.pack(side="left", fill="x", expand=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _set_auth_button_state(button: Any, enabled: bool) -> None:
+        if enabled:
+            button.configure(
+                state="normal",
+                bg="#ffffff",
+                fg="#1e293b",
+                disabledforeground="#94a3b8",
+                cursor="hand2",
+            )
+            border_color = "#cbd5e1"
+        else:
+            button.configure(
+                state="disabled",
+                bg="#f1f5f9",
+                fg="#94a3b8",
+                disabledforeground="#94a3b8",
+                cursor="arrow",
+            )
+            border_color = "#e2e8f0"
+        wrapper = getattr(button, "_border_frame", None)
+        if wrapper is not None:
+            try:
+                wrapper.configure(bg=border_color)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _status_has_saved_session(status: dict[str, Any]) -> bool:
+        return bool(
+            status.get("logged_in")
+            or status.get("state") in ("connected", "expired")
+            or status.get("username")
+            or status.get("has_refresh_token")
+        )
+
+    def _render_cagent_status(
+        self,
+        code: str,
+        username: str = "",
+        *,
+        has_refresh: bool = False,
+        has_session: bool | None = None,
+    ) -> None:
+        if not self.is_alive() or not hasattr(self, "cagent_status_label"):
+            return
+        session_present = bool(username or has_refresh) if has_session is None else bool(has_session)
+        can_refresh = bool(has_refresh) and not getattr(self, "_refresh_in_progress", False)
+        self.cagent_login_btn.configure(state="normal")
+        if code == "connected":
+            text = f"🟢 {translate_for_language('cagent_status_connected', self.language, username=username or 'C-Agent')}"
+            fg = "#047857"
+            self._set_auth_button_state(self.cagent_refresh_btn, can_refresh)
+            self._set_auth_button_state(self.cagent_logout_btn, True)
+        elif code == "unreachable":
+            text = f"🔴 {translate_for_language('cagent_status_unreachable', self.language)}"
+            fg = "#b91c1c"
+            self._set_auth_button_state(self.cagent_refresh_btn, can_refresh)
+            self._set_auth_button_state(self.cagent_logout_btn, session_present)
+        elif code == "expired":
+            text = f"🟡 {translate_for_language('cagent_status_expired', self.language)}"
+            fg = "#b45309"
+            self._set_auth_button_state(self.cagent_refresh_btn, can_refresh)
+            self._set_auth_button_state(self.cagent_logout_btn, True)
+        else:
+            text = f"🟡 {translate_for_language('cagent_status_logged_out', self.language)}"
+            fg = "#64748b"
+            self._set_auth_button_state(self.cagent_refresh_btn, False)
+            self._set_auth_button_state(self.cagent_logout_btn, False)
+        self.cagent_status_label.configure(text=text, fg=fg)
+
+    def _refresh_cagent_status_from_local(self) -> dict[str, Any]:
+        status = self.cagent_gateway.get_status()
+        state = str(status.get("state") or ("connected" if status.get("logged_in") else "logged_out"))
+        self._render_cagent_status(
+            state,
+            str(status.get("username") or ""),
+            has_refresh=bool(status.get("has_refresh_token")),
+            has_session=self._status_has_saved_session(status),
+        )
+        return status
+
+    def _schedule_proactive_refresh(self) -> None:
+        if not self.is_alive() or not self._should_auto_network_probe():
+            return
+        if self._refresh_timer_id is not None:
+            try:
+                self.window.after_cancel(self._refresh_timer_id)
+            except Exception:
+                pass
+            self._refresh_timer_id = None
+        status = self.cagent_gateway.get_status()
+        if not status.get("has_refresh_token"):
+            return
+        remaining = status.get("expires_in_seconds")
+        if remaining is None:
+            return
+        delay_seconds = min(3600.0, max(5.0, float(remaining) - MARGIN_SECONDS_BEFORE_REFRESH))
+        try:
+            self._refresh_timer_id = self.window.after(
+                int(delay_seconds * 1000),
+                lambda: self._trigger_background_refresh(manual=False),
+            )
+        except Exception:
+            self._refresh_timer_id = None
+
+    def _start_liveness_probe(self, *, force: bool = False) -> None:
+        if self._probe_in_progress or not self.is_alive():
+            return
+        self._probe_in_progress = True
+        start_auth_epoch = self._auth_epoch
+
+        def worker() -> None:
+            try:
+                probe = self.cagent_gateway.probe_liveness(force=force)
+            except Exception:
+                probe = {"code": "unreachable", "username": ""}
+            try:
+                local_status = self.cagent_gateway.get_status()
+            except Exception:
+                local_status = {"has_refresh_token": False}
+
+            def finish() -> None:
+                self._probe_in_progress = False
+                if not self.is_alive():
+                    return
+                if start_auth_epoch != self._auth_epoch:
+                    self._refresh_cagent_status_from_local()
+                    return
+                code = str(probe.get("code") or "unreachable")
+                has_saved = self._status_has_saved_session(local_status)
+                if code in ("connected", "expired") and not has_saved:
+                    code = "logged_out"
+                self._render_cagent_status(
+                    code,
+                    str(probe.get("username") or local_status.get("username") or ""),
+                    has_refresh=bool(local_status.get("has_refresh_token")),
+                    has_session=has_saved,
+                )
+                if code == "connected":
+                    self._set_offline_banner_visible(False)
+                    self._schedule_proactive_refresh()
+                self._notify_cagent_auth_changed()
+
+            self._enqueue_ui(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cancel_refresh_timer(self) -> None:
+        timer_id = getattr(self, "_refresh_timer_id", None)
+        self._refresh_timer_id = None
+        if timer_id is not None:
+            try:
+                self.window.after_cancel(timer_id)
+            except Exception:
+                pass
+
+    def _trigger_background_refresh(self, *, manual: bool = False) -> None:
+        if not self.is_alive() or self._refresh_in_progress:
+            return
+        self._refresh_in_progress = True
+        start_auth_epoch = self._auth_epoch
+        if manual:
+            self._set_auth_button_state(self.cagent_refresh_btn, False)
+            self.status.configure(text=translate_for_language("cagent_refresh_in_progress", self.language))
+
+        def worker() -> None:
+            try:
+                ok, msg = self.cagent_gateway.refresh_token(force=True)
+                err_state = "" if ok else self.cagent_gateway.get_last_auth_state()
+            except Exception:
+                ok, msg, err_state = False, "", "transient_error"
+
+            def finish() -> None:
+                self._refresh_in_progress = False
+                if not self.is_alive():
+                    return
+                if start_auth_epoch != self._auth_epoch:
+                    self._refresh_cagent_status_from_local()
+                    if manual:
+                        self.status.configure(text="")
+                    self._notify_cagent_auth_changed()
+                    return
+                status = self._refresh_cagent_status_from_local()
+                if manual:
+                    self.status.configure(text="" if ok else msg)
+                if ok:
+                    self._set_offline_banner_visible(False)
+                    self._schedule_proactive_refresh()
+                elif err_state == "transient_error" and status.get("has_refresh_token"):
+                    self._render_cagent_status(
+                        "unreachable",
+                        str(status.get("username") or ""),
+                        has_refresh=True,
+                        has_session=True,
+                    )
+                    if self._should_auto_network_probe():
+                        self._cancel_refresh_timer()
+                        try:
+                            self._refresh_timer_id = self.window.after(
+                                60_000,
+                                lambda: self._trigger_background_refresh(manual=False),
+                            )
+                        except Exception:
+                            pass
+                elif manual and status.get("state") != "logged_out":
+                    self.open_cagent_login_dialog()
+                self._notify_cagent_auth_changed()
+
+            self._enqueue_ui(finish)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _logout_cagent(self) -> None:
+        self._auth_epoch += 1
+        self._cancel_refresh_timer()
+        self.cagent_gateway.logout()
+        self._refresh_cagent_status_from_local()
+        self._notify_cagent_auth_changed()
+
+    def open_cagent_login_dialog(self, *, on_complete: Any = None, notice: str = "") -> Any:
+        """Open a non-grab Toplevel login prompt so Vietnamese IME input remains unaffected."""
+        from src.ui.window_layout import place_window_in_work_area
+
+        existing = getattr(self, "_login_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    if callable(on_complete):
+                        existing._on_complete = on_complete  # type: ignore[attr-defined]
+                    subtitle_var = getattr(existing, "_subtitle_var", None)
+                    if notice and subtitle_var is not None:
+                        subtitle_var.set(notice)
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return existing
+            except Exception:
+                self._login_dialog = None
+
+        login_win = tk.Toplevel(self.window)
+        login_win.title(translate_for_language("cagent_login_title", self.language))
+        login_win.configure(bg="#ffffff")
+        login_win.resizable(False, False)
+        # Keep transient() and grab_set() disabled so Unikey/EVKey IME continues working.
+        self._login_dialog = login_win
+
+        frame = tk.Frame(login_win, bg="#ffffff", padx=18, pady=14)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        tk.Label(
+            frame,
+            text=translate_for_language("cagent_login_title", self.language),
+            bg="#ffffff",
+            fg="#0f172a",
+            font=("Segoe UI", 11, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="ew")
+
+        subtitle_text = notice or translate_for_language("cagent_login_subtitle", self.language)
+        subtitle_var = tk.StringVar(master=login_win, value=subtitle_text)
+        tk.Label(
+            frame,
+            textvariable=subtitle_var,
+            bg="#ffffff",
+            fg="#475569",
+            font=("Segoe UI", 9),
+            justify="left",
+            wraplength=340,
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 10))
+
+        local_user = str(self.cagent_gateway.get_status().get("username") or "")
+        user_var = tk.StringVar(master=login_win, value=local_user)
+        pwd_var = tk.StringVar(master=login_win, value="")
+        err_var = tk.StringVar(master=login_win, value="")
+
+        tk.Label(
+            frame,
+            text=translate_for_language("cagent_login_username", self.language),
+            bg="#ffffff",
+            fg="#1e293b",
+            font=("Segoe UI", 9),
+        ).grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        user_entry = ttk.Entry(frame, textvariable=user_var, width=30)
+        user_entry.grid(row=2, column=1, sticky="ew", pady=4)
+
+        tk.Label(
+            frame,
+            text=translate_for_language("cagent_login_password", self.language),
+            bg="#ffffff",
+            fg="#1e293b",
+            font=("Segoe UI", 9),
+        ).grid(row=3, column=0, sticky="w", padx=(0, 8), pady=4)
+        pwd_entry = ttk.Entry(frame, textvariable=pwd_var, show="*", width=30)
+        pwd_entry.grid(row=3, column=1, sticky="ew", pady=4)
+
+        err_lbl = tk.Label(
+            frame,
+            textvariable=err_var,
+            bg="#ffffff",
+            fg="#dc2626",
+            font=("Segoe UI", 8),
+            justify="left",
+            wraplength=340,
+            anchor="w",
+        )
+        err_lbl.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 6))
+
+        login_win._on_complete = on_complete  # type: ignore[attr-defined]
+        btn_bar = tk.Frame(frame, bg="#ffffff")
+        btn_bar.grid(row=5, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        completed = {"done": False, "busy": False}
+
+        def _finish(success: bool) -> None:
+            if completed["done"]:
+                return
+            completed["done"] = True
+            pwd_var.set("")
+            if self._login_dialog is login_win:
+                self._login_dialog = None
+            try:
+                if login_win.winfo_exists():
+                    login_win.destroy()
+            except Exception:
+                pass
+            if success and self.is_alive():
+                self._auth_epoch += 1
+                self._set_offline_banner_visible(False)
+                self._refresh_cagent_status_from_local()
+                self._schedule_proactive_refresh()
+                self._notify_cagent_auth_changed()
+            callback = getattr(login_win, "_on_complete", None)
+            if callable(callback):
+                callback(success)
+            elif (
+                not success
+                and self.is_alive()
+                and self.ai_provider == "cagent"
+                and not self.cagent_gateway.get_status().get("logged_in")
+            ):
+                self._set_offline_banner_visible(True)
+
+        cancel_btn = ttk.Button(
+            btn_bar,
+            text=translate_for_language("cagent_login_cancel", self.language),
+            command=lambda: _finish(False),
+        )
+        cancel_btn.pack(side="right")
+        submit_btn = ttk.Button(
+            btn_bar,
+            text=translate_for_language("cagent_login_submit", self.language),
+            style="Primary.TButton",
+        )
+        submit_btn.pack(side="right", padx=(0, 8))
+
+        def _submit(_event: Any = None) -> None:
+            if completed["busy"]:
+                return
+            username = user_var.get().strip()
+            # Do not strip password so leading/trailing password whitespace is preserved verbatim.
+            password = pwd_var.get()
+            if not username or not password:
+                err_var.set(translate_for_language("cagent_login_missing_fields", self.language))
+                return
+            completed["busy"] = True
+            err_var.set("")
+            submit_btn.configure(
+                state="disabled",
+                text=translate_for_language("cagent_login_submitting", self.language),
+            )
+            user_entry.configure(state="disabled")
+            pwd_entry.configure(state="disabled")
+
+            def worker() -> None:
+                try:
+                    ok, msg = self.cagent_gateway.login(username, password)
+                except Exception as exc:
+                    ok, msg = False, str(exc)
+
+                def apply_result() -> None:
+                    completed["busy"] = False
+                    try:
+                        if not login_win.winfo_exists():
+                            if ok and self.is_alive():
+                                self._auth_epoch += 1
+                                self._set_offline_banner_visible(False)
+                                self._refresh_cagent_status_from_local()
+                                self._schedule_proactive_refresh()
+                                self._notify_cagent_auth_changed()
+                            return
+                    except Exception:
+                        return
+                    if ok:
+                        _finish(True)
+                        return
+                    err_var.set(msg)
+                    pwd_var.set("")
+                    submit_btn.configure(
+                        state="normal",
+                        text=translate_for_language("cagent_login_submit", self.language),
+                    )
+                    user_entry.configure(state="normal")
+                    pwd_entry.configure(state="normal")
+                    pwd_entry.focus_set()
+
+                self._enqueue_ui(apply_result)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        submit_btn.configure(command=_submit)
+        login_win.bind("<Return>", _submit)
+        login_win.bind("<Escape>", lambda _e: _finish(False))
+        login_win.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+        login_win.bind("<Destroy>", lambda e: e.widget is login_win and _finish(False), add="+")
+        login_win._subtitle_var = subtitle_var  # type: ignore[attr-defined]
+        login_win._user_var = user_var  # type: ignore[attr-defined]
+        login_win._pwd_var = pwd_var  # type: ignore[attr-defined]
+        login_win._submit = _submit  # type: ignore[attr-defined]
+        login_win._cancel = lambda: _finish(False)  # type: ignore[attr-defined]
+        place_window_in_work_area(
+            login_win,
+            400,
+            235,
+            parent=self.window,
+            min_width=360,
+            min_height=210,
+            fit_content=True,
+        )
+        login_win.lift()
+        login_win.focus_force()
+        (pwd_entry if local_user else user_entry).focus_set()
+        return login_win
+
+    def _render_offline_fallback(self, question: str, *, case_diagnosis: str = "", intent: str = "business") -> None:
+        if case_diagnosis:
+            self.answer.configure(text=case_diagnosis)
+            self.conversation_history.append({"role": "assistant", "content": case_diagnosis})
+            self.scroll_to_bottom()
+            return
+
+        from src.services.business_chat_knowledge import local_fallback as _local_fallback
+
+        fallback_answer = _local_fallback(question, self.language, intent=intent)
+        fallback = (
+            f"{translate_for_language('operations_assistant_fallback_header', self.language)}\n"
+            f"{translate_for_language('operations_assistant_fallback_notice', self.language)}\n\n"
+            f"{fallback_answer}"
+        )
+        self.answer.configure(text=fallback)
+        self.conversation_history.append({"role": "assistant", "content": fallback})
+        self.scroll_to_bottom()
+
+    def _set_composer_busy(self, busy: bool, status_text: str = "") -> None:
+        self._in_progress = bool(busy)
+        state = "disabled" if busy else "normal"
+        self.send_button.configure(state=state)
+        for button in self.suggestion_buttons:
+            button.configure(state=state)
+        self.status.configure(text=status_text)
+
+    def _handle_login_dialog_result(self, logged_in: bool) -> None:
+        pending = self._pending_question
+        self._pending_question = None
+        if not self.is_alive():
+            return
+        if not pending:
+            self._set_composer_busy(False)
+            return
+        question = pending["question"]
+        case_diagnosis = pending["case_diagnosis"]
+        intent = pending["intent"]
+        history_snapshot = pending["history"]
+        sync = bool(pending["sync"])
+        attached_image = pending.get("attached_image")
+        if not logged_in:
+            self._set_composer_busy(False)
+            self._set_offline_banner_visible(True)
+            self._render_offline_fallback(question, case_diagnosis=case_diagnosis, intent=intent)
+            return
+        self._set_offline_banner_visible(False)
+        self._set_composer_busy(
+            True,
+            "⏳ " + translate_for_language("operations_assistant_ai_in_progress", self.language),
+        )
+        self.answer.configure(text=translate_for_language("operations_business_chat_analyzing", self.language))
+        if sync:
+            self._request(question, None, attached_image, history=history_snapshot, sync=True, auth_retried=True)
+        else:
+            thread = threading.Thread(
+                target=self._request,
+                args=(question, None, attached_image),
+                kwargs={"history": history_snapshot, "auth_retried": True},
+                daemon=True,
+            )
+            self._current_thread = thread
+            thread.start()
+
     def _on_provider_selected(self, event: Any = None) -> None:
         val = self.provider_var.get() if hasattr(self, "provider_var") else ""
         if val == self._provider_gemini_label:
@@ -1380,6 +2126,18 @@ class OperationsBusinessChatDialog:
         else:
             self.ai_provider = "cagent"
         remember_ai_provider(self.ai_provider)
+        self._sync_provider_ui()
+        if self.ai_provider == "cagent":
+            self._refresh_cagent_status_from_local()
+            if self._should_auto_network_probe():
+                self._start_liveness_probe(force=False)
+                self._schedule_proactive_refresh()
+        else:
+            existing_login = getattr(self, "_login_dialog", None)
+            if existing_login is not None:
+                cancel_fn = getattr(existing_login, "_cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
 
     def _use_suggestion(self, prompt: str, *, sync: bool = False) -> None:
         self.question_var.set(prompt)
@@ -1447,6 +2205,7 @@ class OperationsBusinessChatDialog:
         *,
         history: list[dict[str, str]] | None = None,
         sync: bool = False,
+        auth_retried: bool = False,
     ) -> None:
         if context is None:
             retrieval_query = question
@@ -1484,13 +2243,23 @@ class OperationsBusinessChatDialog:
             full_context = f"{img_notice}\n{full_context}"
 
         if getattr(self, "ai_provider", "cagent") == "cagent":
+            cagent_kwargs: dict[str, Any] = {
+                "chat_id": getattr(self, "session_id", None),
+                "history": history,
+                "transport": getattr(self, "cagent_transport", None),
+                "session_file": getattr(self.cagent_gateway, "session_file", None),
+            }
+            custom_endpoint = str(getattr(self.cagent_gateway, "endpoint_url", "") or "").strip()
+            custom_base = str(getattr(self.cagent_gateway, "base_url", "") or "").strip().rstrip("/")
+            if custom_endpoint:
+                cagent_kwargs["endpoint_url"] = custom_endpoint
+            elif custom_base and custom_base != DEFAULT_CAGENT_BASE_URL:
+                cagent_kwargs["endpoint_url"] = f"{custom_base}{urlparse(DEFAULT_CAGENT_PREDICTION_URL).path}"
             result = request_cagent_chat_guidance(
                 question,
                 full_context,
                 self.language,
-                chat_id=getattr(self, "session_id", None),
-                history=history,
-                transport=getattr(self, "cagent_transport", None),
+                **cagent_kwargs,
             )
         else:
             result = request_gemini_web_business_guidance(
@@ -1502,13 +2271,29 @@ class OperationsBusinessChatDialog:
             )
 
         if sync:
-            self._apply(result, question, case_diagnosis=case_diagnosis, intent=intent)
+            self._apply(
+                result,
+                question,
+                case_diagnosis=case_diagnosis,
+                intent=intent,
+                history=history,
+                attached_image=attached_image,
+                sync=True,
+                auth_retried=auth_retried,
+            )
         else:
-            try:
-                if self.is_alive():
-                    self.window.after(0, lambda: self._apply(result, question, case_diagnosis=case_diagnosis, intent=intent))
-            except Exception:
-                pass
+            self._enqueue_ui(
+                lambda: self._apply(
+                    result,
+                    question,
+                    case_diagnosis=case_diagnosis,
+                    intent=intent,
+                    history=history,
+                    attached_image=attached_image,
+                    sync=False,
+                    auth_retried=auth_retried,
+                )
+            )
 
     def _apply(
         self,
@@ -1516,6 +2301,11 @@ class OperationsBusinessChatDialog:
         question: str,
         case_diagnosis: str = "",
         intent: str = "business",
+        *,
+        history: list[dict[str, str]] | None = None,
+        attached_image: Any = None,
+        sync: bool = False,
+        auth_retried: bool = False,
     ) -> None:
         if not self.is_alive():
             return
@@ -1533,28 +2323,59 @@ class OperationsBusinessChatDialog:
                     self.scroll_to_bottom()
                     return
             else:
+                self._set_offline_banner_visible(False)
+                self._refresh_cagent_status_from_local()
+                self._schedule_proactive_refresh()
+                self._notify_cagent_auth_changed()
                 self.answer.configure(text=result.answer)
                 self.conversation_history.append({"role": "assistant", "content": result.answer})
                 self.scroll_to_bottom()
                 return
 
-        if case_diagnosis:
-            self.answer.configure(text=case_diagnosis)
-            self.conversation_history.append({"role": "assistant", "content": case_diagnosis})
-            self.scroll_to_bottom()
-            return
+        auth_state = str(getattr(result, "auth_state", "") or "")
+        if (
+            getattr(self, "ai_provider", "cagent") == "cagent"
+            and result.status == "unavailable"
+            and auth_state in ("auth_required", "session_expired")
+        ):
+            self._refresh_cagent_status_from_local()
+            self._notify_cagent_auth_changed()
+            if not auth_retried:
+                self._pending_question = {
+                    "question": question,
+                    "case_diagnosis": case_diagnosis,
+                    "intent": intent,
+                    "history": list(history) if history else [],
+                    "attached_image": attached_image,
+                    "sync": sync,
+                }
+                notice_key = (
+                    "cagent_session_expired_notice"
+                    if auth_state == "session_expired"
+                    else "cagent_auth_required_notice"
+                )
+                notice_text = translate_for_language(notice_key, self.language)
+                self._set_composer_busy(True, notice_text)
+                self.open_cagent_login_dialog(
+                    on_complete=self._handle_login_dialog_result,
+                    notice=notice_text,
+                )
+                return
+            self._set_offline_banner_visible(True)
+        elif (
+            getattr(self, "ai_provider", "cagent") == "cagent"
+            and result.status == "unavailable"
+            and auth_state == "transient_error"
+        ):
+            status = self.cagent_gateway.get_status()
+            self._render_cagent_status(
+                "unreachable",
+                str(status.get("username") or ""),
+                has_refresh=bool(status.get("has_refresh_token")),
+                has_session=self._status_has_saved_session(status),
+            )
 
-        from src.services.business_chat_knowledge import local_fallback as _local_fallback
-
-        fallback_answer = _local_fallback(question, self.language, intent=intent)
-        fallback = (
-            f"{translate_for_language('operations_assistant_fallback_header', self.language)}\n"
-            f"{translate_for_language('operations_assistant_fallback_notice', self.language)}\n\n"
-            f"{fallback_answer}"
-        )
-        self.answer.configure(text=fallback)
-        self.conversation_history.append({"role": "assistant", "content": fallback})
-        self.scroll_to_bottom()
+        self._render_offline_fallback(question, case_diagnosis=case_diagnosis, intent=intent)
 
     def _open_fy_knowledge_update(self) -> None:
         """Mở hộp thoại cập nhật kiến thức AI theo năm tài chính."""

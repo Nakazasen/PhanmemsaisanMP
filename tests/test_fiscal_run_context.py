@@ -1515,6 +1515,7 @@ def test_gui_save_db_picker_edge_cases_signature_and_tkinter_baseline_flow(monke
     from tkinter import ttk
 
     from src.db.schema import create_schema, get_connection
+    from src.services.fiscal_run import resolve_uniform_policy_path
     from src.services.manual_staffing_overrides import save_manual_baseline_override
     from src.universal_app import (
         MPManagerApp,
@@ -1667,7 +1668,7 @@ def test_gui_save_db_picker_edge_cases_signature_and_tkinter_baseline_flow(monke
             str(ext_cost),
             str(ext_hc),
             25750.0,
-            paths.uniform_policy_path,
+            resolve_uniform_policy_path(2028, paths.uniform_policy_path, base_dir=project.root_dir),
             paths.manual_input_store,
             project.operational_database,
         )

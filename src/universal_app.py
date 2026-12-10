@@ -26,6 +26,16 @@ def _default_fiscal_year(today: datetime | None = None) -> int:
     return current.year + 1 if current.month >= 4 else current.year
 
 
+def _truncate_middle_path(path: object, max_len: int = 58) -> str:
+    """Shorten a long file path using a middle ellipsis while preserving root and filename."""
+    text = str(path or "").strip()
+    if len(text) <= max_len or max_len < 12:
+        return text
+    head_len = max(6, int((max_len - 1) * 0.38))
+    tail_len = max(5, max_len - 1 - head_len)
+    return f"{text[:head_len]}…{text[-tail_len:]}"
+
+
 def _filter_cost_center_choices(choices, query: str) -> list[str]:
     """Filter visible CC choices without mutating the source selection list."""
     normalized_query = "".join(
@@ -142,15 +152,23 @@ from src.services.headcount_source_importer import (
 from src.services.manual_staffing_overrides import (
     copy_missing_baselines_from_april,
     find_missing_baseline_ccs,
+    normalize_manual_g6_to_g5_transitions,
+    normalize_manual_time_rows,
     save_manual_baseline_override,
     save_manual_g6_to_g5_transitions,
     save_manual_time_overrides,
 )
-from src.services.fiscal_run import annual_default_paths, create_fiscal_run_context, preflight_fiscal_run
+from src.services.fiscal_run import (
+    annual_default_paths,
+    create_fiscal_run_context,
+    preflight_fiscal_run,
+    resolve_uniform_policy_path,
+)
 from src.services.preflight_cache import cached_preflight_fiscal_run, get_cached_preflight
 from src.services.project_config import (
     ProjectConfig,
     discover_or_create_project,
+    parse_fiscal_year as _parse_valid_fiscal_year,
     remember_last_project,
     remember_ui_language,
     read_ui_language,
@@ -179,14 +197,19 @@ from src.services.batch_publication import publish_selected_cc_batch
 from src.parsers.manual_event_drivers import TEMPLATE_COLUMNS, ensure_manual_event_drivers_template
 from src.parsers.manual_headcount import (
     BUS_DRIVER_COLUMNS,
+    bus_headcount_csv_path,
     ensure_manual_bus_headcount_template,
     ensure_manual_headcount_template,
     get_required_headcount_periods,
     parse_manual_headcount,
+    read_bus_headcount_csv,
+    resolve_bus_headcount_record,
     resolve_manual_headcount_source_dir,
+    upsert_bus_headcount_csv,
     validate_manual_headcount_rows,
 )
 from src.ui.window_layout import (
+    attach_tooltip,
     bind_dynamic_wraplength,
     bind_mousewheel_to_canvas,
     enable_window_minmax_buttons,
@@ -197,6 +220,7 @@ from src.utils.excel_helpers import (
     find_form_template_structure_issues,
     find_hub_sheet_name,
     get_fy_months,
+    normalize_cc_code,
     read_exchange_rate_from_form,
     validate_exchange_rate,
 )
@@ -956,12 +980,16 @@ class MPManagerApp:
         width, height = self._initial_window_size(root.winfo_screenwidth(), root.winfo_screenheight())
         place_window_in_work_area(self.root, width, height, min_width=480, min_height=360)
         self.application_version = self._application_version()
-        initial_fiscal_year = _default_fiscal_year()
-        self.project, project_created = discover_or_create_project(BASE_DIR, initial_fiscal_year)
+        fallback_fiscal_year = _default_fiscal_year()
+        self.project, project_created = discover_or_create_project(BASE_DIR, fallback_fiscal_year)
+        initial_fiscal_year = self.project.get_last_fiscal_year(default=fallback_fiscal_year)
+        if initial_fiscal_year is None:
+            initial_fiscal_year = fallback_fiscal_year
         if self.project.ensure_fiscal_year(initial_fiscal_year):
             self.project.save()
         initial_paths = self.project.fiscal_paths(initial_fiscal_year)
         self.project_file = tk.StringVar(value=self.project.config_path)
+        self.project_file_display = tk.StringVar(value=_truncate_middle_path(self.project.config_path))
         template_path = initial_paths.template_path
         self.fiscal_year = tk.StringVar(value=str(initial_fiscal_year))
         self.exchange_rate = tk.StringVar(value=self._initial_exchange_rate(template_path))
@@ -972,16 +1000,27 @@ class MPManagerApp:
         self.source_dir = tk.StringVar(value=initial_paths.source_dir)
         self.headcount_source_dir = tk.StringVar(value=initial_paths.headcount_source_dir)
         self._auto_path_fiscal_year = initial_fiscal_year
+        self._suspend_source_traces = False
+        self._uniform_badge_token = 0
+        self._uniform_badge_state: tuple[str, dict[str, str], str, str] = ("uniform_badge_none", {}, "muted", "")
+        self._ai_dot_tooltip_text = ""
+        self._headcount_source_is_warning = False
         # Keep semantic state for dynamic labels so a language change renders
         # the current state instead of retaining text from the old language.
         self._headcount_source_status_state = {"kind": "database"}
         self._preflight_status_state = {"kind": "key", "key": "preflight_untested_label", "params": {}}
-        self.headcount_source_status = tk.StringVar(value=self._initial_headcount_source_status())
+        initial_hc_text, self._headcount_source_is_warning = self._read_headcount_source_status()
+        self.headcount_source_status = tk.StringVar(value=initial_hc_text)
         self.preflight_status = tk.StringVar(value=t("preflight_untested_label"))
         self._preflight_token = 0
         self._approved_preflight_signature = None
         self._approved_preflight_report = None
         self._approved_uniform_policy_path = None
+        self._preflight_after_id = None
+        self._preflight_pending_force_refresh = False
+        self._preflight_in_progress_token = None
+        self._preflight_checked_token = None
+        self._preflight_checked_rate = None
         self.last_excel_mtime = 0.0
         self.syncing_master = False
         self._pipeline_busy = False
@@ -1003,6 +1042,7 @@ class MPManagerApp:
         self.template_path.trace_add("write", self._on_source_selection_changed)
         self.source_dir.trace_add("write", self._on_source_selection_changed)
         self.headcount_source_dir.trace_add("write", self._on_source_selection_changed)
+        self.exchange_rate.trace_add("write", self._on_exchange_rate_changed)
         self.setup_styles()
         self.setup_ui()
         self.preflight_status.trace_add("write", self._on_workflow_state_changed)
@@ -1019,57 +1059,340 @@ class MPManagerApp:
         self.root.after(500, self._mark_preflight_stale)
         self.root.after(1200, self._start_update_discovery)
 
+    def _fiscal_year_dropdown_values(self) -> list[str]:
+        default_fy = _default_fiscal_year()
+        years = set(self.project.valid_fiscal_years()) if hasattr(self, "project") else set()
+        years.update((default_fy - 1, default_fy, default_fy + 1))
+        current = _parse_valid_fiscal_year(self.fiscal_year.get()) if hasattr(self, "fiscal_year") else None
+        if current is not None:
+            years.add(current)
+        return [str(year) for year in sorted(years)]
+
+    def _refresh_fiscal_year_choices(self) -> None:
+        combo = getattr(self, "fiscal_year_entry", None)
+        if combo is None or not isinstance(combo, ttk.Combobox):
+            return
+        try:
+            combo.configure(values=self._fiscal_year_dropdown_values())
+        except tk.TclError:
+            pass
+
+    def _refresh_project_file_display(self) -> None:
+        display_var = getattr(self, "project_file_display", None)
+        if display_var is not None:
+            display_var.set(_truncate_middle_path(self.project_file.get()))
+
+    def _compute_uniform_policy_badge_state(
+        self,
+        fiscal_year: int,
+        *,
+        configured: str | None = None,
+        shared: str | None = None,
+        project_root: str | None = None,
+    ) -> tuple[str, dict[str, str], str, str]:
+        from src.services.uniform_policy_store import shared_uniform_policy_path
+
+        def _same(left: str, right: str) -> bool:
+            return bool(left and right) and os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+        root_dir = self.project.root_dir if project_root is None else project_root
+        configured_path = (self.project.configured_uniform_policy_path(fiscal_year) or "") if configured is None else configured
+        shared_path = (shared_uniform_policy_path(fiscal_year, runtime_root=root_dir) or "") if shared is None else shared
+        if configured_path and not _same(configured_path, shared_path):
+            try:
+                if os.path.isfile(configured_path):
+                    return ("uniform_badge_pinned_local", {}, "amber", configured_path)
+            except OSError:
+                pass
+            return ("uniform_badge_pinned_missing", {}, "red", configured_path)
+
+        if shared_path:
+            try:
+                if os.path.isfile(shared_path):
+                    mtime_text = datetime.fromtimestamp(os.stat(shared_path).st_mtime).strftime("%Y-%m-%d %H:%M")
+                    return ("uniform_badge_auto_lan_time", {"time": mtime_text}, "green", shared_path)
+            except OSError:
+                pass
+
+        try:
+            local_resolved = resolve_uniform_policy_path(
+                fiscal_year,
+                None,
+                base_dir=root_dir,
+                shared_policy_root="",
+            )
+        except Exception:
+            local_resolved = None
+        if local_resolved:
+            return ("uniform_badge_auto_local", {}, "neutral", local_resolved)
+        return ("uniform_badge_none", {}, "muted", "")
+
+    def _apply_uniform_policy_badge_state(self, state: tuple[str, dict[str, str], str, str]) -> None:
+        self._uniform_badge_state = state
+        badge = getattr(self, "uniform_policy_badge", None)
+        if badge is None:
+            return
+        key, params, tone, _tooltip_path = state
+        palette = {
+            "green": ("#ecfdf5", "#047857", "#a7f3d0"),
+            "amber": ("#fffbeb", "#b45309", "#fcd34d"),
+            "red": ("#fef2f2", "#b91c1c", "#fecaca"),
+            "neutral": ("#f1f5f9", "#334155", "#cbd5e1"),
+            "muted": ("#f1f5f9", "#64748b", "#cbd5e1"),
+        }
+        bg, fg, border = palette.get(tone, palette["muted"])
+        try:
+            if badge.winfo_exists():
+                badge.configure(text=t(key, **params), bg=bg, fg=fg, highlightbackground=border)
+        except tk.TclError:
+            pass
+
+    def _uniform_policy_badge_tooltip(self) -> str:
+        _key, _params, _tone, tooltip_path = getattr(
+            self, "_uniform_badge_state", ("uniform_badge_none", {}, "muted", "")
+        )
+        if tooltip_path:
+            return t("uniform_badge_tooltip_path", path=tooltip_path)
+        return t("uniform_badge_tooltip_none")
+
+    def _refresh_uniform_policy_badge(self) -> None:
+        if not hasattr(self, "uniform_policy_badge") or not hasattr(self, "project"):
+            return
+        token = getattr(self, "_uniform_badge_token", 0) + 1
+        self._uniform_badge_token = token
+        fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+        if fiscal_year is None:
+            self._apply_uniform_policy_badge_state(("uniform_badge_none", {}, "muted", ""))
+            return
+        from src.services.uniform_policy_store import shared_uniform_policy_path
+
+        project_root = self.project.root_dir
+        configured = self.project.configured_uniform_policy_path(fiscal_year) or ""
+        shared = shared_uniform_policy_path(fiscal_year, runtime_root=project_root) or ""
+        uses_unc = configured.startswith("\\\\") or (not configured and shared.startswith("\\\\"))
+        if not uses_unc:
+            self._apply_uniform_policy_badge_state(
+                self._compute_uniform_policy_badge_state(
+                    fiscal_year,
+                    configured=configured,
+                    shared=shared,
+                    project_root=project_root,
+                )
+            )
+            return
+
+        self._apply_uniform_policy_badge_state(("uniform_badge_checking", {}, "muted", shared or configured))
+
+        def worker(
+            req_token: int = token,
+            req_fy: int = fiscal_year,
+            req_configured: str = configured,
+            req_shared: str = shared,
+            req_root: str = project_root,
+        ) -> None:
+            state = self._compute_uniform_policy_badge_state(
+                req_fy,
+                configured=req_configured,
+                shared=req_shared,
+                project_root=req_root,
+            )
+            self._run_on_ui_thread(
+                lambda: req_token == getattr(self, "_uniform_badge_token", 0)
+                and self._apply_uniform_policy_badge_state(state)
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_ai_chat_status_dot(self) -> None:
+        dot = getattr(self, "ai_status_dot_lbl", None)
+        if dot is None:
+            return
+        try:
+            from src.services.cagent_session import get_auth_status
+
+            status = get_auth_status()
+            state = str(status.get("state") or "logged_out")
+            username = str(status.get("username") or "").strip()
+        except Exception:
+            state, username = "logged_out", ""
+        if state == "connected":
+            color = "#16a34a"
+            self._ai_dot_tooltip_text = t("cagent_dot_tooltip_connected", username=username or "C-Agent")
+        elif state == "expired":
+            color = "#d97706"
+            self._ai_dot_tooltip_text = t("cagent_dot_tooltip_expired")
+        else:
+            color = "#94a3b8"
+            self._ai_dot_tooltip_text = t("cagent_dot_tooltip_logged_out")
+        try:
+            if dot.winfo_exists():
+                dot.configure(fg=color)
+        except tk.TclError:
+            pass
+
     def _on_staffing_selection_changed(self, *_args):
+        if getattr(self, "_suspend_source_traces", False):
+            return
         self._refresh_fiscal_year_labels()
-        raw = str(self.fiscal_year.get() or "").strip()
-        if len(raw) != 4 or not raw.isdigit():
+        fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+        if fiscal_year is None:
+            self._preflight_token = getattr(self, "_preflight_token", 0) + 1
+            self._approved_preflight_signature = None
+            self._approved_preflight_report = None
+            self._approved_uniform_policy_path = None
+            self._accepted_missing_categories = ()
+            if hasattr(self, "start_btn"):
+                self.start_btn.configure(state=tk.DISABLED)
+            if hasattr(self, "preflight_status"):
+                self._set_preflight_status("preflight_untested_label")
+            self._refresh_uniform_policy_badge()
+            self._update_workflow_guide()
             return
-        fiscal_year = int(raw)
-        if not 2000 <= fiscal_year <= 2100:
-            return
+        previous_fy = getattr(self, "_auto_path_fiscal_year", None)
         created = self.project.ensure_fiscal_year(fiscal_year)
+        remembered = self.project.set_last_fiscal_year(fiscal_year)
         paths = self.project.fiscal_paths(fiscal_year)
-        if created:
-            self.project.save()
-        self.template_path.set(paths.template_path)
-        self.source_dir.set(paths.source_dir)
-        self.headcount_source_dir.set(paths.headcount_source_dir)
-        self.exchange_rate.set(self._initial_exchange_rate(paths.template_path))
+        if created or remembered:
+            try:
+                self.project.save()
+            except OSError as exc:
+                self.log(f"Không lưu được năm tài chính FY{fiscal_year}: {exc}")
+        self._suspend_source_traces = True
+        try:
+            self.template_path.set(paths.template_path)
+            self.source_dir.set(paths.source_dir)
+            self.headcount_source_dir.set(paths.headcount_source_dir)
+            self.exchange_rate.set(self._initial_exchange_rate(paths.template_path))
+        finally:
+            self._suspend_source_traces = False
         self._auto_path_fiscal_year = fiscal_year
+        if previous_fy is not None and previous_fy != fiscal_year:
+            self._selected_cc_values = []
+            self._update_cc_selection_summary()
+        self._refresh_fiscal_year_choices()
+        self._refresh_uniform_policy_badge()
         if hasattr(self, "headcount_source_status"):
             self._set_headcount_source_status_from_database()
+        self._update_workflow_guide()
         self._mark_preflight_stale()
 
     def _on_source_selection_changed(self, *_args):
+        if getattr(self, "_suspend_source_traces", False):
+            return
+        self._mark_preflight_stale()
+
+    def _invalidate_preflight_approval(self) -> int:
+        prev_after = getattr(self, "_preflight_after_id", None)
+        if prev_after is not None and hasattr(self, "root") and hasattr(self.root, "after_cancel"):
+            try:
+                self.root.after_cancel(prev_after)
+            except tk.TclError:
+                pass
+        self._preflight_after_id = None
+        self._preflight_pending_force_refresh = False
+        self._preflight_token = getattr(self, "_preflight_token", 0) + 1
+        self._preflight_in_progress_token = None
+        self._preflight_checked_token = None
+        self._preflight_checked_rate = None
+        self._approved_preflight_signature = None
+        self._approved_preflight_report = None
+        self._approved_uniform_policy_path = None
+        self._accepted_missing_categories = ()
+        return self._preflight_token
+
+    def _on_exchange_rate_changed(self, *_args, immediate: bool = False, allow_retry: bool = True):
+        if getattr(self, "_suspend_source_traces", False) or getattr(self, "_pipeline_busy", False):
+            return
+        if not hasattr(self, "start_btn"):
+            return
+        if hasattr(self.start_btn, "winfo_exists"):
+            try:
+                if not self.start_btn.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+        try:
+            rate = validate_exchange_rate(self.exchange_rate.get())
+        except ValueError as exc:
+            self._invalidate_preflight_approval()
+            self.start_btn.configure(state=tk.DISABLED)
+            if hasattr(self, "preflight_status"):
+                self._set_preflight_error_status(exc)
+            self._update_workflow_guide()
+            return
+        if immediate:
+            approved_sig = getattr(self, "_approved_preflight_signature", None)
+            approved_report = getattr(self, "_approved_preflight_report", None)
+            if (
+                isinstance(approved_sig, tuple)
+                and len(approved_sig) > 4
+                and approved_sig[4] == rate
+                and getattr(approved_report, "can_run", False)
+            ):
+                return
+            current_token = getattr(self, "_preflight_token", 0)
+            if (
+                getattr(self, "_preflight_in_progress_token", None) == current_token
+                and getattr(self, "_preflight_checked_rate", None) == rate
+            ):
+                return
+            if (
+                not allow_retry
+                and getattr(self, "_preflight_after_id", None) is None
+                and getattr(self, "_preflight_checked_token", None) == current_token
+                and getattr(self, "_preflight_checked_rate", None) == rate
+            ):
+                return
+            pending_force_refresh = bool(
+                getattr(self, "_preflight_after_id", None) is not None
+                and getattr(self, "_preflight_pending_force_refresh", False)
+            )
+            token = self._invalidate_preflight_approval()
+            self.start_btn.configure(state=tk.DISABLED)
+            if hasattr(self, "preflight_status"):
+                self._set_preflight_status(
+                    "preflight_refreshing_all" if pending_force_refresh else "preflight_checking_selected"
+                )
+            self._start_preflight_check(token, force_refresh=pending_force_refresh)
+            return
         self._mark_preflight_stale()
 
     def _mark_preflight_stale(self, force_refresh: bool = False):
         """Disable calculation immediately when the selected source changes."""
         if not hasattr(self, "start_btn"):
             return
-        self._preflight_token += 1
-        self._approved_preflight_signature = None
-        self._approved_preflight_report = None
-        self._approved_uniform_policy_path = None
-        self._accepted_missing_categories = ()
-        token = self._preflight_token
+        token = self._invalidate_preflight_approval()
+        self._preflight_pending_force_refresh = bool(force_refresh)
         self.start_btn.configure(state=tk.DISABLED)
         self._set_preflight_status(
             "preflight_refreshing_all" if force_refresh else "preflight_checking_selected"
         )
-        self.root.after(350, lambda: self._start_preflight_check(token, force_refresh=force_refresh))
+        self._preflight_after_id = self.root.after(
+            350, lambda: self._start_preflight_check(token, force_refresh=force_refresh)
+        )
 
     def _start_preflight_check(self, token: int, *, force_refresh: bool = False):
         if token != self._preflight_token:
             return
+        self._preflight_after_id = None
+        self._preflight_pending_force_refresh = False
         try:
-            fiscal_year = int(self.fiscal_year.get())
+            fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+            if fiscal_year is None:
+                raise ValueError(t("invalid_fiscal_year_msg"))
             template = self.template_path.get().strip()
             source = self.source_dir.get().strip()
             headcount = self.headcount_source_dir.get().strip()
             exchange_rate = validate_exchange_rate(self.exchange_rate.get())
+            self._preflight_checked_token = token
+            self._preflight_checked_rate = float(exchange_rate)
             selected_ccs = self._parse_selected_cc_codes()
+            # Resolve and create per-FY project entries strictly on the UI thread.
+            paths = self._project_paths(fiscal_year)
+            operational_db = self._operational_database()
         except Exception as exc:
+            if hasattr(self, "start_btn"):
+                self.start_btn.configure(state=tk.DISABLED)
             self._set_preflight_error_status(exc)
             return
 
@@ -1077,10 +1400,11 @@ class MPManagerApp:
             started_at = time.perf_counter()
             try:
                 self._run_on_ui_thread(
-                    self._set_preflight_status,
-                    "preflight_scanning_form" if force_refresh else "preflight_checking_metadata",
+                    lambda: token == self._preflight_token
+                    and self._set_preflight_status(
+                        "preflight_scanning_form" if force_refresh else "preflight_checking_metadata"
+                    )
                 )
-                paths = self._project_paths(fiscal_year)
                 context = create_fiscal_run_context(
                     fiscal_year,
                     template_path=template,
@@ -1094,7 +1418,7 @@ class MPManagerApp:
                     manual_input_store=paths.manual_input_store,
                     manual_special_inheritance_dir=paths.manual_special_inheritance_dir,
                     manual_special_legacy_starts=paths.manual_special_legacy_starts,
-                    operational_database_path=self._operational_database(),
+                    operational_database_path=operational_db,
                     base_dir=self.project.root_dir,
                 )
                 checker = lambda active_context: preflight_fiscal_run(
@@ -1156,7 +1480,7 @@ class MPManagerApp:
                     exchange_rate,
                     context.uniform_policy_path,
                     paths.manual_input_store,
-                    self._operational_database(),
+                    operational_db,
                 )
                 self._run_on_ui_thread(
                     self._finish_preflight_check,
@@ -1182,6 +1506,8 @@ class MPManagerApp:
                     time.perf_counter() - started_at,
                 )
 
+        self._preflight_in_progress_token = token
+        self._preflight_checked_rate = float(exchange_rate)
         threading.Thread(target=worker, daemon=True).start()
 
     def _selected_headcount_source_coverage(
@@ -1310,19 +1636,23 @@ class MPManagerApp:
     ):
         if token != self._preflight_token:
             return
+        self._preflight_in_progress_token = None
         reusable = bool(getattr(report, "can_run", False))
         if reusable:
             self._approved_preflight_signature = signature
             self._approved_preflight_report = report
             self._approved_uniform_policy_path = getattr(context, "uniform_policy_path", None)
             self._set_preflight_completed_status(ok, summary, report, cache_hit, elapsed_seconds)
-            self.start_btn.configure(state=tk.NORMAL)
+            self.start_btn.configure(state=tk.DISABLED if getattr(self, "_pipeline_busy", False) else tk.NORMAL)
         else:
             self._set_preflight_completed_status(ok, summary, report, cache_hit, elapsed_seconds)
             self.start_btn.configure(state=tk.DISABLED)
 
     def _project_paths(self, fiscal_year: int | None = None):
-        year = int(fiscal_year if fiscal_year is not None else self.fiscal_year.get())
+        raw_year = fiscal_year if fiscal_year is not None else self.fiscal_year.get()
+        year = _parse_valid_fiscal_year(raw_year)
+        if year is None:
+            raise ValueError(t("invalid_fiscal_year_msg"))
         created = self.project.ensure_fiscal_year(year)
         paths = self.project.fiscal_paths(year)
         if created:
@@ -1335,7 +1665,17 @@ class MPManagerApp:
     def _manual_input_store(self, fiscal_year: int | None = None) -> str:
         return self._project_paths(fiscal_year).manual_input_store
 
-    def _initial_headcount_source_status(self) -> str:
+    def _apply_headcount_source_status_style(self, is_warning: bool) -> None:
+        self._headcount_source_is_warning = bool(is_warning)
+        label = getattr(self, "headcount_source_status_lbl", None)
+        if label is None:
+            return
+        try:
+            label.configure(foreground="#b45309" if is_warning else "#475569")
+        except tk.TclError:
+            pass
+
+    def _read_headcount_source_status(self) -> tuple[str, bool]:
         conn = None
         try:
             conn = get_connection(self._operational_database())
@@ -1348,33 +1688,62 @@ class MPManagerApp:
             }
             updated = values.get("headcount_source_updated_at", "")
             if not updated:
-                return t("db_status_unimported")
+                return t("db_status_unimported"), False
             imported = values.get("headcount_source_imported_files", "?")
             total = values.get("headcount_source_files", "?")
             skipped = values.get("headcount_source_skipped_files", "?")
             errors = values.get("headcount_source_error_files", "?")
             fy = values.get("headcount_source_fiscal_year", "?")
-            return t("db_status_imported_summary", fy=fy, imported=imported, total=total, skipped=skipped, errors=errors, time=updated[:16])
+            formatted_time = updated[:16].replace("T", " ")
+            try:
+                has_errors = int(errors) > 0
+            except (TypeError, ValueError):
+                has_errors = False
+            imported_fy = _parse_valid_fiscal_year(fy)
+            selected_fy = _parse_valid_fiscal_year(self.fiscal_year.get()) if hasattr(self, "fiscal_year") else None
+            fy_mismatch = imported_fy is not None and selected_fy is not None and imported_fy != selected_fy
+            return (
+                t(
+                    "db_status_imported_summary",
+                    fy=fy,
+                    imported=imported,
+                    total=total,
+                    skipped=skipped,
+                    errors=errors,
+                    time=formatted_time,
+                ),
+                has_errors or fy_mismatch,
+            )
         except Exception:
-            return t("db_status_read_error")
+            return t("db_status_read_error"), True
         finally:
             if conn is not None:
                 conn.close()
 
+    def _initial_headcount_source_status(self) -> str:
+        text, _warning = self._read_headcount_source_status()
+        return text
+
     def _set_headcount_source_status(self, key: str, **params) -> None:
         self._headcount_source_status_state = {"kind": "key", "key": key, "params": dict(params)}
         self.headcount_source_status.set(t(key, **params))
+        self._apply_headcount_source_status_style(key in ("hc_source_needs_sync", "db_status_read_error"))
 
     def _set_headcount_source_status_from_database(self) -> None:
         self._headcount_source_status_state = {"kind": "database"}
-        self.headcount_source_status.set(self._initial_headcount_source_status())
+        text, is_warning = self._read_headcount_source_status()
+        self.headcount_source_status.set(text)
+        self._apply_headcount_source_status_style(is_warning)
 
     def _refresh_headcount_source_status(self) -> None:
         state = getattr(self, "_headcount_source_status_state", {"kind": "database"})
         if state["kind"] == "database":
-            self.headcount_source_status.set(self._initial_headcount_source_status())
+            text, is_warning = self._read_headcount_source_status()
+            self.headcount_source_status.set(text)
+            self._apply_headcount_source_status_style(is_warning)
             return
         self.headcount_source_status.set(t(state["key"], **state.get("params", {})))
+        self._apply_headcount_source_status_style(state["key"] in ("hc_source_needs_sync", "db_status_read_error"))
 
     def _refresh_fiscal_year_labels(self, *_args):
         raw = self.fiscal_year.get().strip()
@@ -1398,16 +1767,33 @@ class MPManagerApp:
         self.project = project
         remember_last_project(project.config_path)
         self.project_file.set(project.config_path)
-        paths = self._project_paths(self._current_fiscal_year())
-        self.template_path.set(paths.template_path)
-        self.source_dir.set(paths.source_dir)
-        self.headcount_source_dir.set(paths.headcount_source_dir)
-        self.exchange_rate.set(self._initial_exchange_rate(paths.template_path))
+        self._refresh_project_file_display()
+        target_fy = project.get_last_fiscal_year(default=_default_fiscal_year())
+        if target_fy is None:
+            target_fy = _default_fiscal_year()
+        created = self.project.ensure_fiscal_year(target_fy)
+        paths = self.project.fiscal_paths(target_fy)
+        if created:
+            self.project.save()
+        self._suspend_source_traces = True
+        try:
+            self.fiscal_year.set(str(target_fy))
+            self.template_path.set(paths.template_path)
+            self.source_dir.set(paths.source_dir)
+            self.headcount_source_dir.set(paths.headcount_source_dir)
+            self.exchange_rate.set(self._initial_exchange_rate(paths.template_path))
+        finally:
+            self._suspend_source_traces = False
+        self._auto_path_fiscal_year = target_fy
+        self._refresh_fiscal_year_labels()
+        self._refresh_fiscal_year_choices()
+        self._refresh_uniform_policy_badge()
         self._selected_cc_values = []
         self._available_cc_choices = []
         self._update_cc_selection_summary()
         self._set_headcount_source_status_from_database()
         self.load_cc_list()
+        self._update_workflow_guide()
         self._mark_preflight_stale()
         self.log(t("project_profile_using", path=project.config_path))
 
@@ -1433,9 +1819,11 @@ class MPManagerApp:
             if os.path.isfile(config_path):
                 project = ProjectConfig.load(config_path)
             else:
+                current_fy = self._current_fiscal_year()
                 project = ProjectConfig.create_legacy_compatible(
-                    root_dir, self._current_fiscal_year(), config_path=config_path
+                    root_dir, current_fy, config_path=config_path
                 )
+                project.set_last_fiscal_year(current_fy)
                 project.save()
             self._activate_project(project)
         except Exception as exc:
@@ -1517,10 +1905,12 @@ class MPManagerApp:
 
         def save_configuration():
             try:
+                cleaned_uniform = _clean_input_path(variables["uniform_policy"].get())
                 self.project.update_storage_paths(
                     fiscal_year,
                     operational_database=_clean_input_path(variables["operational_database"].get()),
-                    uniform_policy_path=_clean_input_path(variables["uniform_policy"].get()),
+                    uniform_policy_path=cleaned_uniform,
+                    uniform_policy_prefer_shared=(cleaned_uniform == ""),
                     manual_input_store=_clean_input_path(variables["manual_input"].get()),
                     manual_special_inheritance_dir=_clean_input_path(variables["manual_special_inheritance"].get()),
                     manual_special_legacy_starts=_parse_manual_special_legacy_starts(
@@ -1531,9 +1921,14 @@ class MPManagerApp:
                 )
                 self.project.save()
                 refreshed = self._project_paths(fiscal_year)
-                self.template_path.set(refreshed.template_path)
-                self.source_dir.set(refreshed.source_dir)
-                self.headcount_source_dir.set(refreshed.headcount_source_dir)
+                self._suspend_source_traces = True
+                try:
+                    self.template_path.set(refreshed.template_path)
+                    self.source_dir.set(refreshed.source_dir)
+                    self.headcount_source_dir.set(refreshed.headcount_source_dir)
+                finally:
+                    self._suspend_source_traces = False
+                self._refresh_uniform_policy_badge()
                 self._mark_preflight_stale()
                 self.log(t("project_profile_saved_storage", fy=fiscal_year))
                 dialog.destroy()
@@ -1662,17 +2057,19 @@ class MPManagerApp:
         if not hasattr(self, "workflow_cards"):
             return
 
-        try:
-            fiscal_year_ready = int(self.fiscal_year.get()) >= 2000
-        except (TypeError, ValueError):
-            fiscal_year_ready = False
-        source_ready = all(
+        fiscal_year_ready = _parse_valid_fiscal_year(self.fiscal_year.get()) is not None
+        template_value = self.template_path.get().strip()
+        source_value = self.source_dir.get().strip()
+        headcount_value = self.headcount_source_dir.get().strip()
+        paths_ready = all(
             (
-                os.path.isfile(self.template_path.get()),
-                os.path.isdir(self.source_dir.get()),
-                os.path.isdir(self.headcount_source_dir.get()),
+                os.path.isfile(template_value) or os.path.isdir(template_value),
+                os.path.isdir(source_value),
+                os.path.isdir(headcount_value),
             )
         )
+        cc_ready = bool(getattr(self, "_selected_cc_values", []))
+        source_ready = paths_ready and cc_ready
         report = self._approved_preflight_report
         preflight_ready = bool(report and getattr(report, "ok", False))
         preflight_warning = bool(report and getattr(report, "can_continue_incomplete", False))
@@ -1695,14 +2092,19 @@ class MPManagerApp:
             background, foreground, marker = palette[state]
             card, badge, title, detail = widgets
             card.configure(bg=background, highlightbackground=foreground)
+            badge_parent = getattr(badge, "master", card)
+            if badge_parent is not card:
+                badge_parent.configure(bg=background)
             for widget in (badge, title, detail):
                 widget.configure(bg=background, fg=foreground)
             badge.configure(text=marker)
 
         if not fiscal_year_ready:
             next_action = t("workflow_next_fiscal_year")
-        elif not source_ready:
+        elif not paths_ready:
             next_action = t("workflow_next_sources")
+        elif not cc_ready:
+            next_action = t("workflow_next_select_cc")
         elif preflight_warning:
             next_action = t("workflow_next_warning")
         elif not preflight_ready:
@@ -1717,12 +2119,59 @@ class MPManagerApp:
             style.theme_use("clam")
         except Exception:
             pass
-        style.configure("Header.TLabel", font=("Segoe UI", 15, "bold"), foreground="#0f172a")
-        style.configure("WorkflowTitle.TLabel", font=("Segoe UI", 11, "bold"), foreground="#1e293b")
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"), padding=10)
+        surface_bg = "#f8fafc"
+        card_bg = "#ffffff"
+        root_widget = getattr(self, "root", None)
+        if root_widget is not None:
+            try:
+                root_widget.configure(bg=surface_bg)
+            except tk.TclError:
+                pass
+        style.configure("TFrame", background=surface_bg)
+        style.configure("TLabel", background=surface_bg, foreground="#0f172a", font=("Segoe UI", 9))
+        style.configure("Card.TFrame", background=card_bg)
+        style.configure("Card.TLabel", background=card_bg, foreground="#1e293b", font=("Segoe UI", 9))
+        style.configure("MutedCard.TLabel", background=card_bg, foreground="#64748b", font=("Segoe UI", 8))
+        style.configure("GroupLabel.TLabel", background=surface_bg, foreground="#475569", font=("Segoe UI", 8, "bold"))
+        style.configure("Header.TLabel", background=surface_bg, font=("Segoe UI", 14, "bold"), foreground="#0f172a")
+        style.configure("WorkflowTitle.TLabel", background=surface_bg, font=("Segoe UI", 10, "bold"), foreground="#1e293b")
+        style.configure(
+            "TButton",
+            background=card_bg,
+            foreground="#0f172a",
+            bordercolor="#cbd5e1",
+            lightcolor=card_bg,
+            darkcolor="#e2e8f0",
+            padding=(9, 3),
+            font=("Segoe UI", 9),
+        )
+        style.map(
+            "TButton",
+            background=[("disabled", "#f1f5f9"), ("pressed", "#e2e8f0"), ("active", "#f1f5f9")],
+            foreground=[("disabled", "#94a3b8")],
+        )
+        style.configure(
+            "Primary.TButton",
+            background="#0284c7",
+            foreground="#ffffff",
+            bordercolor="#0369a1",
+            lightcolor="#0ea5e9",
+            darkcolor="#0369a1",
+            focuscolor="#bae6fd",
+            font=("Segoe UI", 10, "bold"),
+            padding=(16, 5),
+        )
+        style.map(
+            "Primary.TButton",
+            background=[("disabled", "#94a3b8"), ("pressed", "#0369a1"), ("active", "#0369a1")],
+            foreground=[("disabled", "#f1f5f9"), ("active", "#ffffff"), ("pressed", "#ffffff")],
+            bordercolor=[("disabled", "#64748b"), ("pressed", "#075985"), ("active", "#0369a1")],
+            lightcolor=[("disabled", "#cbd5e1"), ("pressed", "#0369a1"), ("active", "#0ea5e9")],
+            darkcolor=[("disabled", "#64748b"), ("pressed", "#075985"), ("active", "#0369a1")],
+        )
 
     def setup_ui(self):
-        shell = ttk.Frame(self.root, padding=10)
+        shell = ttk.Frame(self.root, padding=(10, 6, 10, 6))
         shell.pack(fill=tk.BOTH, expand=True)
         shell.columnconfigure(0, weight=1)
         shell.rowconfigure(0, weight=1)
@@ -1731,102 +2180,196 @@ class MPManagerApp:
         content_shell.grid(row=0, column=0, sticky="nsew")
         content_shell.columnconfigure(0, weight=1)
         content_shell.rowconfigure(0, weight=1)
-        content_canvas = tk.Canvas(content_shell, highlightthickness=0, borderwidth=0)
+        content_canvas = tk.Canvas(content_shell, bg="#f8fafc", highlightthickness=0, borderwidth=0)
         vertical_scrollbar = ttk.Scrollbar(content_shell, orient=tk.VERTICAL, command=content_canvas.yview)
         horizontal_scrollbar = ttk.Scrollbar(content_shell, orient=tk.HORIZONTAL, command=content_canvas.xview)
+        self.content_canvas = content_canvas
+        self.vertical_scrollbar = vertical_scrollbar
+        self.horizontal_scrollbar = horizontal_scrollbar
         content_canvas.configure(
             yscrollcommand=vertical_scrollbar.set,
             xscrollcommand=horizontal_scrollbar.set,
         )
         content_canvas.grid(row=0, column=0, sticky="nsew")
         vertical_scrollbar.grid(row=0, column=1, sticky="ns")
+        vertical_scrollbar.grid_remove()
         horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        horizontal_scrollbar.grid_remove()
 
-        container = ttk.Frame(content_canvas, padding=6)
+        container = ttk.Frame(content_canvas, padding=(4, 0, 6, 2))
         content_window = content_canvas.create_window((0, 0), window=container, anchor="nw")
 
-        def refresh_scroll_region(_event=None):
-            # Keep the scrollable content attached to the canvas origin.  Without
-            # this normalization Tk can retain an offset while recomputing the
-            # scroll region after a resize, exposing an empty white band above
-            # the main screen.
-            content_canvas.coords(content_window, 0, 0)
-            content_canvas.configure(scrollregion=content_canvas.bbox("all"))
+        def _sync_scrollbars() -> None:
+            # Measure outer content_shell rather than post-scrollbar content_canvas so
+            # scrollbars cannot stay latched visible after expanding back past threshold.
+            shell_w = int(content_shell.winfo_width())
+            shell_h = int(content_shell.winfo_height())
+            if shell_w <= 1 or shell_h <= 1:
+                return
+            req_w = int(container.winfo_reqwidth())
+            req_h = int(container.winfo_reqheight())
+            sb_w = max(1, int(vertical_scrollbar.winfo_reqwidth()))
+            sb_h = max(1, int(horizontal_scrollbar.winfo_reqheight()))
+            need_x = req_w > shell_w + 2
+            need_y = req_h > shell_h + 2
+            if need_y and not need_x:
+                need_x = req_w > (shell_w - sb_w) + 2
+            if need_x and not need_y:
+                need_y = req_h > (shell_h - sb_h) + 2
+            if need_x:
+                if not horizontal_scrollbar.winfo_manager():
+                    horizontal_scrollbar.grid()
+            else:
+                if horizontal_scrollbar.winfo_manager():
+                    horizontal_scrollbar.grid_remove()
+                content_canvas.xview_moveto(0.0)
+            if need_y:
+                if not vertical_scrollbar.winfo_manager():
+                    vertical_scrollbar.grid()
+            else:
+                if vertical_scrollbar.winfo_manager():
+                    vertical_scrollbar.grid_remove()
+                content_canvas.yview_moveto(0.0)
+            avail_w = max(1, shell_w - (sb_w if need_y else 0))
+            target_w = max(avail_w, req_w)
+            current_w = int(float(content_canvas.itemcget(content_window, "width") or 0))
+            if current_w != target_w:
+                content_canvas.itemconfigure(content_window, width=target_w)
 
-        def resize_content_width(event):
+        def refresh_scroll_region(_event=None):
             content_canvas.coords(content_window, 0, 0)
-            content_canvas.itemconfigure(
-                content_window,
-                width=max(event.width, container.winfo_reqwidth()),
-            )
+            _sync_scrollbars()
+            bbox = content_canvas.bbox("all")
+            if bbox is not None:
+                content_canvas.configure(scrollregion=bbox)
 
         container.bind("<Configure>", refresh_scroll_region)
-        content_canvas.bind("<Configure>", resize_content_width)
+        content_shell.bind("<Configure>", refresh_scroll_region)
         content_canvas.after_idle(lambda: content_canvas.yview_moveto(0.0))
-        bind_mousewheel_to_canvas(self.root, content_canvas)
-
-        container.columnconfigure(1, weight=1)
-
-        header_frame = ttk.Frame(container)
-        header_frame.grid(row=0, column=0, sticky="w", pady=(0, 10))
-        self.main_heading = ttk.Label(header_frame, text="", style="Header.TLabel")
-        self.main_heading.pack(anchor="w")
-        self.version_lbl = ttk.Label(
-            header_frame,
-            text=t("app_version", version=self.application_version),
-            foreground="#4b5563",
+        bind_mousewheel_to_canvas(
+            self.root,
+            content_canvas,
+            should_scroll=lambda: bool(vertical_scrollbar.winfo_manager()),
         )
-        self.version_lbl.pack(anchor="w", pady=(2, 0))
-        project_bar = ttk.Frame(container)
-        project_bar.grid(row=0, column=1, columnspan=2, sticky="e", pady=(0, 10))
 
-        lang_frame = ttk.Frame(project_bar)
-        lang_frame.pack(side="left", padx=(0, 12))
-        self.lang_lbl = ttk.Label(lang_frame, text=t("language_label"))
+        container.columnconfigure(0, weight=1)
+
+        # 1. Header bar: title/version + utility actions on row 0, compact project bar on row 1.
+        header_top = ttk.Frame(container)
+        header_top.grid(row=0, column=0, sticky="ew")
+        header_top.columnconfigure(0, weight=1)
+
+        title_box = ttk.Frame(header_top)
+        title_box.grid(row=0, column=0, sticky="w")
+        self.main_heading = ttk.Label(title_box, text="", style="Header.TLabel")
+        self.main_heading.pack(side="left", anchor="w")
+        self.version_lbl = ttk.Label(
+            title_box,
+            text=t("app_version", version=self.application_version),
+            foreground="#64748b",
+            font=("Segoe UI", 8),
+        )
+        self.version_lbl.pack(side="left", anchor="sw", padx=(10, 0), pady=(0, 3))
+
+        utility_bar = ttk.Frame(header_top)
+        utility_bar.grid(row=0, column=1, sticky="e")
+        self.lang_lbl = ttk.Label(utility_bar, text=t("language_label"))
         self.lang_lbl.pack(side="left", padx=(0, 4))
         self.lang_combo = ttk.Combobox(
-            lang_frame,
+            utility_bar,
             textvariable=self.language_var,
             values=[name for _, name in get_supported_languages()],
             state="readonly",
             width=11,
         )
-        self.lang_combo.pack(side="left")
+        self.lang_combo.pack(side="left", padx=(0, 8))
         self.lang_combo.bind("<<ComboboxSelected>>", self._on_language_selected)
-
-        ttk.Label(project_bar, textvariable=self.project_file, width=40).pack(side="left", padx=(0, 6))
-        self.open_proj_btn = ttk.Button(project_bar, text=t("open_project_btn"), command=self.open_project)
-        self.open_proj_btn.pack(side="left")
-        self.create_proj_btn = ttk.Button(project_bar, text=t("create_project_btn"), command=self.create_project)
-        self.create_proj_btn.pack(side="left", padx=(6, 0))
-        self.config_proj_btn = ttk.Button(project_bar, text=t("config_project_btn"), command=self.configure_project_storage)
-        self.config_proj_btn.pack(
-            side="left", padx=(6, 0)
+        self.user_guide_btn = ttk.Button(
+            utility_bar,
+            text=t("user_guide_btn"),
+            command=self.open_user_guide,
         )
+        self.user_guide_btn.pack(side="left", padx=(0, 6))
+        self.update_app_btn = ttk.Button(
+            utility_bar,
+            text=t("install_update_btn"),
+            command=self.install_application_update,
+        )
+        self.update_app_btn.pack(side="left")
 
-        self.fiscal_year_lbl = ttk.Label(container, text=t("fiscal_year_label"))
-        self.fiscal_year_lbl.grid(row=1, column=0, sticky="w", pady=4)
-        self.fiscal_year_entry = ttk.Entry(container, textvariable=self.fiscal_year, width=20)
-        self.fiscal_year_entry.grid(row=1, column=1, sticky="w")
+        project_bar = ttk.Frame(container)
+        project_bar.grid(row=1, column=0, sticky="ew", pady=(3, 5))
+        # Pack right-side project buttons first so narrow windows truncate only the path label.
+        self.config_proj_btn = ttk.Button(project_bar, text=t("config_project_btn"), command=self.configure_project_storage)
+        self.config_proj_btn.pack(side="right", padx=(6, 0))
+        self.create_proj_btn = ttk.Button(project_bar, text=t("create_project_btn"), command=self.create_project)
+        self.create_proj_btn.pack(side="right", padx=(6, 0))
+        self.open_proj_btn = ttk.Button(project_bar, text=t("open_project_btn"), command=self.open_project)
+        self.open_proj_btn.pack(side="right")
+        self.project_file_lbl = ttk.Label(
+            project_bar,
+            textvariable=self.project_file_display,
+            foreground="#475569",
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.project_file_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        attach_tooltip(self.project_file_lbl, self.project_file.get)
+
+        # 2. Elevated form card with aligned label (col 0), input (col 1), and action buttons (col 2).
+        form_border = tk.Frame(container, bg="#e2e8f0", bd=0, highlightthickness=0)
+        form_border.grid(row=2, column=0, sticky="ew")
+        form_border.columnconfigure(0, weight=1)
+        form_card = ttk.Frame(form_border, style="Card.TFrame", padding=(10, 5))
+        form_card.grid(row=0, column=0, sticky="ew", padx=1, pady=1)
+        form_card.columnconfigure(1, weight=1)
+
+        self.fiscal_year_lbl = ttk.Label(form_card, text=t("fiscal_year_label"), style="Card.TLabel")
+        self.fiscal_year_lbl.grid(row=0, column=0, sticky="w", padx=(0, 12), pady=1)
+        fy_row = ttk.Frame(form_card, style="Card.TFrame")
+        fy_row.grid(row=0, column=1, columnspan=2, sticky="ew", pady=1)
+        self.fiscal_year_entry = ttk.Combobox(
+            fy_row,
+            textvariable=self.fiscal_year,
+            values=self._fiscal_year_dropdown_values(),
+            width=12,
+        )
+        self.fiscal_year_entry.pack(side="left")
+        self.uniform_policy_badge = tk.Label(
+            fy_row,
+            text="",
+            bg="#f1f5f9",
+            fg="#64748b",
+            highlightbackground="#cbd5e1",
+            highlightthickness=1,
+            padx=8,
+            pady=1,
+            font=("Segoe UI", 8, "bold"),
+        )
+        self.uniform_policy_badge.pack(side="left", padx=(10, 0))
+        attach_tooltip(self.uniform_policy_badge, self._uniform_policy_badge_tooltip)
 
         # Tỷ giá (USD/VND)
-        self.exchange_rate_lbl = ttk.Label(container, text=t("exchange_rate_label"))
-        self.exchange_rate_lbl.grid(row=2, column=0, sticky="w", pady=4)
-        self.exchange_rate_entry = ttk.Entry(container, textvariable=self.exchange_rate, width=20)
-        self.exchange_rate_entry.grid(row=2, column=1, sticky="w")
-        self.exchange_rate_hint_lbl = ttk.Label(container, text=t("exchange_rate_hint"))
-        self.exchange_rate_hint_lbl.grid(
-            row=2, column=2, sticky="w", padx=(12, 0)
+        self.exchange_rate_lbl = ttk.Label(form_card, text=t("exchange_rate_label"), style="Card.TLabel")
+        self.exchange_rate_lbl.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=1)
+        fx_row = ttk.Frame(form_card, style="Card.TFrame")
+        fx_row.grid(row=1, column=1, columnspan=2, sticky="ew", pady=1)
+        self.exchange_rate_entry = ttk.Entry(fx_row, textvariable=self.exchange_rate, width=14)
+        self.exchange_rate_entry.pack(side="left")
+        self.exchange_rate_entry.bind(
+            "<FocusOut>",
+            lambda _event: self._on_exchange_rate_changed(immediate=True, allow_retry=False),
         )
+        self.exchange_rate_entry.bind("<Return>", lambda _event: self._on_exchange_rate_changed(immediate=True))
+        self.exchange_rate_hint_lbl = ttk.Label(fx_row, text=t("exchange_rate_hint"), style="MutedCard.TLabel")
+        self.exchange_rate_hint_lbl.pack(side="left", padx=(10, 0))
 
-        self.template_lbl = ttk.Label(container, text=t("template_label"))
-        self.template_lbl.grid(row=3, column=0, sticky="w", pady=(8, 4))
-        self.template_path_entry = ttk.Entry(container, textvariable=self.template_path)
-        self.template_path_entry.grid(
-            row=3, column=1, sticky="ew", padx=(0, 8), pady=(8, 4)
-        )
-        template_buttons = ttk.Frame(container)
-        template_buttons.grid(row=3, column=2, sticky="w", pady=(8, 4))
+        self.template_lbl = ttk.Label(form_card, text=t("template_label"), style="Card.TLabel")
+        self.template_lbl.grid(row=2, column=0, sticky="w", padx=(0, 12), pady=1)
+        self.template_path_entry = ttk.Entry(form_card, textvariable=self.template_path)
+        self.template_path_entry.grid(row=2, column=1, sticky="ew", padx=(0, 8), pady=1)
+        template_buttons = ttk.Frame(form_card, style="Card.TFrame")
+        template_buttons.grid(row=2, column=2, sticky="ew", pady=1)
         self.browse_template_file_btn = ttk.Button(
             template_buttons,
             text=t("btn_browse_file"),
@@ -1840,63 +2383,77 @@ class MPManagerApp:
         )
         self.browse_template_dir_btn.pack(side="left", padx=(6, 0))
 
-        self.cost_source_lbl = ttk.Label(container, text=t("cost_source_dir_label"))
-        self.cost_source_lbl.grid(row=4, column=0, sticky="w", pady=4)
-        self.source_dir_entry = ttk.Entry(container, textvariable=self.source_dir)
-        self.source_dir_entry.grid(
-            row=4, column=1, columnspan=2, sticky="ew"
+        self.cost_source_lbl = ttk.Label(form_card, text=t("cost_source_dir_label"), style="Card.TLabel")
+        self.cost_source_lbl.grid(row=3, column=0, sticky="w", padx=(0, 12), pady=1)
+        self.source_dir_entry = ttk.Entry(form_card, textvariable=self.source_dir)
+        self.source_dir_entry.grid(row=3, column=1, sticky="ew", padx=(0, 8), pady=1)
+        cost_buttons = ttk.Frame(form_card, style="Card.TFrame")
+        cost_buttons.grid(row=3, column=2, sticky="ew", pady=1)
+        self.browse_source_dir_btn = ttk.Button(
+            cost_buttons,
+            text=t("btn_browse_dir"),
+            command=self.browse_source_dir,
         )
+        self.browse_source_dir_btn.pack(side="left")
 
-        self.headcount_source_lbl = ttk.Label(container, text=t("headcount_source_dir_label"))
-        self.headcount_source_lbl.grid(row=5, column=0, sticky="w", pady=4)
-        self.headcount_source_dir_entry = ttk.Entry(container, textvariable=self.headcount_source_dir)
-        self.headcount_source_dir_entry.grid(row=5, column=1, sticky="ew", padx=(0, 8))
-        source_buttons = ttk.Frame(container)
-        source_buttons.grid(row=5, column=2, sticky="w")
+        self.headcount_source_lbl = ttk.Label(form_card, text=t("headcount_source_dir_label"), style="Card.TLabel")
+        self.headcount_source_lbl.grid(row=4, column=0, sticky="w", padx=(0, 12), pady=1)
+        self.headcount_source_dir_entry = ttk.Entry(form_card, textvariable=self.headcount_source_dir)
+        self.headcount_source_dir_entry.grid(row=4, column=1, sticky="ew", padx=(0, 8), pady=1)
+        source_buttons = ttk.Frame(form_card, style="Card.TFrame")
+        source_buttons.grid(row=4, column=2, sticky="ew", pady=1)
+        self.browse_headcount_source_dir_btn = ttk.Button(
+            source_buttons,
+            text=t("btn_browse_dir"),
+            command=self.browse_headcount_source_dir,
+        )
+        self.browse_headcount_source_dir_btn.pack(side="left")
         self.update_db_btn = ttk.Button(
             source_buttons,
             text=t("update_db_btn"),
             command=self.update_headcount_database,
         )
-        self.update_db_btn.pack(side="left")
-        ttk.Label(
-            container,
-            textvariable=self.headcount_source_status,
-            font=("Segoe UI", 9, "italic"),
-        ).grid(row=6, column=1, columnspan=2, sticky="w", pady=(0, 8))
+        self.update_db_btn.pack(side="left", padx=(6, 0))
 
-        self.cc_lbl = ttk.Label(container, text=t("cost_center_label"))
-        self.cc_lbl.grid(row=7, column=0, sticky="w", pady=4)
-        cc_frame = ttk.Frame(container)
-        cc_frame.grid(row=7, column=1, sticky="ew")
-        cc_frame.columnconfigure(0, weight=1)
+        self.headcount_source_status_lbl = ttk.Label(
+            form_card,
+            textvariable=self.headcount_source_status,
+            style="Card.TLabel",
+            font=("Segoe UI", 8, "italic"),
+            foreground="#b45309" if self._headcount_source_is_warning else "#475569",
+        )
+        self.headcount_source_status_lbl.grid(row=5, column=1, columnspan=2, sticky="w", pady=(0, 1))
+
+        self.cc_lbl = ttk.Label(form_card, text=t("cost_center_label"), style="Card.TLabel")
+        self.cc_lbl.grid(row=6, column=0, sticky="w", padx=(0, 12), pady=1)
         ttk.Entry(
-            cc_frame,
+            form_card,
             textvariable=self.cc_code_filter,
             state="readonly",
-            width=42,
-        ).grid(row=0, column=0, sticky="ew")
+        ).grid(row=6, column=1, sticky="ew", padx=(0, 8), pady=1)
+        cc_buttons = ttk.Frame(form_card, style="Card.TFrame")
+        cc_buttons.grid(row=6, column=2, sticky="ew", pady=1)
         self.cc_select_btn = ttk.Button(
-            cc_frame,
+            cc_buttons,
             text=t("select_room_btn"),
             command=self._open_cc_selection_dialog,
         )
-        self.cc_select_btn.grid(row=0, column=1, padx=(6, 0))
+        self.cc_select_btn.pack(side="left")
         self.refresh_btn = ttk.Button(
-            cc_frame,
+            cc_buttons,
             text=t("reload_cc_btn"),
             command=self.refresh_cost_centers_from_form,
         )
-        self.refresh_btn.grid(row=0, column=2, padx=(4, 0))
-        self.cc_hint_lbl = ttk.Label(container, text=t("cc_hint"))
-        self.cc_hint_lbl.grid(
-            row=7, column=2, sticky="w", padx=(12, 0)
-        )
+        self.refresh_btn.pack(side="left", padx=(6, 0))
+        attach_tooltip(self.refresh_btn, lambda: t("reload_cc_tooltip"))
+        self.cc_hint_lbl = ttk.Label(form_card, text=t("cc_hint"), style="MutedCard.TLabel")
+        self.cc_hint_lbl.grid(row=7, column=1, columnspan=2, sticky="w", pady=(0, 1))
 
-        guide_panel = ttk.Frame(container, padding=(0, 6))
-        guide_panel.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(4, 8))
+        # 3. Five-step guided progress bar.
+        guide_panel = ttk.Frame(container, padding=(0, 6, 0, 2))
+        guide_panel.grid(row=3, column=0, sticky="ew")
         self.workflow_guide_lbl = ttk.Label(guide_panel, text=t("workflow_guide_title"), style="WorkflowTitle.TLabel")
-        self.workflow_guide_lbl.pack(anchor="w", pady=(0, 6))
+        self.workflow_guide_lbl.pack(anchor="w", pady=(0, 3))
         workflow_row = ttk.Frame(guide_panel)
         workflow_row.pack(fill="x")
         workflow_steps = (
@@ -1910,285 +2467,180 @@ class MPManagerApp:
         for column, (number, title_key, detail_key) in enumerate(workflow_steps):
             workflow_row.columnconfigure(column, weight=1, uniform="workflow")
             card = tk.Frame(workflow_row, bg="#f0f2f5", highlightthickness=1, highlightbackground="#66707a")
-            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 4, 0), ipadx=6, ipady=4)
-            badge = tk.Label(card, text=number, font=("Segoe UI", 11, "bold"), bg="#f0f2f5", fg="#66707a")
-            badge.pack(anchor="w")
-            title = tk.Label(card, text=f"{number}. {t(title_key)}", font=("Segoe UI", 9, "bold"), bg="#f0f2f5", fg="#66707a")
-            title.pack(anchor="w")
+            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 5, 0), ipadx=6, ipady=2)
+            card_header = tk.Frame(card, bg="#f0f2f5")
+            card_header.pack(fill="x")
+            badge = tk.Label(card_header, text=number, font=("Segoe UI", 9, "bold"), bg="#f0f2f5", fg="#66707a")
+            badge.pack(side="left", padx=(0, 4))
+            title = tk.Label(card_header, text=f"{number}. {t(title_key)}", font=("Segoe UI", 9, "bold"), bg="#f0f2f5", fg="#66707a")
+            title.pack(side="left", anchor="w")
             detail = tk.Label(card, text=t(detail_key), font=("Segoe UI", 8), bg="#f0f2f5", fg="#66707a")
-            detail.pack(anchor="w")
+            detail.pack(anchor="w", pady=(1, 0))
             self.workflow_cards.append((card, badge, title, detail))
         self.workflow_next_action = ttk.Label(guide_panel, text="", wraplength=900, font=("Segoe UI", 9, "bold"))
-        self.workflow_next_action.pack(anchor="w", pady=(7, 0))
+        self.workflow_next_action.pack(anchor="w", pady=(4, 0))
+        bind_dynamic_wraplength(content_canvas, (self.workflow_next_action,), padding=24, min_wrap=280)
 
+        # 4. Secondary task buttons split into 2 compact rows to prevent horizontal scrolling.
         actions = ttk.Frame(container)
-        actions.grid(row=9, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        self.action_buttons = []
+        actions.grid(row=4, column=0, sticky="ew", pady=(4, 1))
+        actions.columnconfigure(1, weight=1)
+        self.action_buttons = [(self.update_app_btn, "install_update_btn")]
+
+        self.action_inputs_lbl = ttk.Label(actions, text=t("action_group_inputs_label"), style="GroupLabel.TLabel")
+        self.action_inputs_lbl.grid(row=0, column=0, sticky="w", padx=(0, 10), pady=1)
+        inputs_row = ttk.Frame(actions)
+        inputs_row.grid(row=0, column=1, sticky="w", pady=1)
         for key, command in (
             ("manual_headcount_btn", self.open_headcount_editor_v2),
             ("event_driver_btn", self.open_event_driver_editor),
-            ("source_order_btn", self.open_source_order_editor),
             ("uniform_policy_btn", self.open_uniform_policy_editor),
-            ("output_cost_row_order_btn", self.open_output_cost_row_ordering),
-            ("install_update_btn", self.install_application_update),
-            ("variance_analysis_btn", self.open_variance_tab),
         ):
-            btn = ttk.Button(actions, text=t(key), command=command)
-            btn.pack(side="left", padx=(0, 8))
+            btn = ttk.Button(inputs_row, text=t(key), command=command)
+            btn.pack(side="left", padx=(0, 6))
             self.action_buttons.append((btn, key))
 
-        ttk.Separator(container, orient=tk.HORIZONTAL).grid(
-            row=10, column=0, columnspan=3, sticky="ew", pady=8
-        )
+        self.action_config_lbl = ttk.Label(actions, text=t("action_group_config_label"), style="GroupLabel.TLabel")
+        self.action_config_lbl.grid(row=1, column=0, sticky="w", padx=(0, 10), pady=1)
+        config_row = ttk.Frame(actions)
+        config_row.grid(row=1, column=1, sticky="w", pady=1)
+        for key, command in (
+            ("source_order_btn", self.open_source_order_editor),
+            ("output_cost_row_order_btn", self.open_output_cost_row_ordering),
+            ("variance_analysis_btn", self.open_variance_tab),
+        ):
+            btn = ttk.Button(config_row, text=t(key), command=command)
+            btn.pack(side="left", padx=(0, 6))
+            self.action_buttons.append((btn, key))
 
-        check_actions = ttk.Frame(container)
-        check_actions.grid(row=11, column=0, sticky="w")
+        # 5. Pinned execution footer outside content_canvas so primary CTA and AI chat never clip or float over logs.
+        footer_border = tk.Frame(shell, bg="#cbd5e1", bd=0, highlightthickness=0)
+        footer_border.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        footer_border.columnconfigure(0, weight=1)
+        self.action_footer = ttk.Frame(footer_border, style="Card.TFrame", padding=(10, 5))
+        self.action_footer.grid(row=0, column=0, sticky="ew", padx=1, pady=1)
+
+        # Pack right-side primary CTA and AI button first so long preflight text cannot clip them.
+        footer_right = ttk.Frame(self.action_footer, style="Card.TFrame")
+        footer_right.pack(side="right")
+
+        footer_left = ttk.Frame(self.action_footer, style="Card.TFrame")
+        footer_left.pack(side="left", fill="x", expand=True)
         self.deep_scan_btn = ttk.Button(
-            check_actions,
+            footer_left,
             text=t("deep_scan_btn"),
             command=lambda: self._mark_preflight_stale(force_refresh=True),
         )
         self.deep_scan_btn.pack(side="left")
-        preflight_status_lbl = ttk.Label(
-            container,
+        self.preflight_status_lbl = ttk.Label(
+            footer_left,
             textvariable=self.preflight_status,
+            style="Card.TLabel",
+            foreground="#334155",
             font=("Segoe UI", 9, "italic"),
-            wraplength=700,
+            wraplength=520,
         )
-        preflight_status_lbl.grid(row=11, column=1, columnspan=2, sticky="w", padx=(8, 0))
-        bind_dynamic_wraplength(content_canvas, (self.workflow_next_action,), padding=28, min_wrap=280)
+        self.preflight_status_lbl.pack(side="left", fill="x", expand=True, padx=(10, 10))
         bind_dynamic_wraplength(
-            content_canvas,
-            (preflight_status_lbl,),
-            padding=40,
-            min_wrap=220,
-            extra_padding_fn=check_actions.winfo_reqwidth,
+            footer_left,
+            (self.preflight_status_lbl,),
+            padding=24,
+            min_wrap=160,
+            extra_padding_fn=self.deep_scan_btn.winfo_reqwidth,
         )
+
+        self.ai_chat_frame = tk.Frame(
+            footer_right,
+            bg="#f0f9ff",
+            highlightbackground="#7dd3fc",
+            highlightthickness=1,
+            padx=8,
+            pady=4,
+            cursor="hand2",
+        )
+        self.ai_chat_frame.pack(side="left", padx=(0, 8))
+        self.ai_status_dot_lbl = tk.Label(
+            self.ai_chat_frame,
+            text="●",
+            bg="#f0f9ff",
+            fg="#94a3b8",
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.ai_status_dot_lbl.pack(side="left", padx=(0, 4))
+        self.ai_chat_btn = tk.Button(
+            self.ai_chat_frame,
+            text=f"✦ {t('operations_business_chat_title')}",
+            command=self.open_business_chat_assistant,
+            bg="#f0f9ff",
+            fg="#0369a1",
+            activebackground="#e0f2fe",
+            activeforeground="#0c4a6e",
+            bd=0,
+            highlightthickness=0,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.ai_chat_btn.pack(side="left")
+        self.ai_chat_frame.bind("<Button-1>", lambda _e: self.open_business_chat_assistant())
+        self.ai_status_dot_lbl.bind("<Button-1>", lambda _e: self.open_business_chat_assistant())
+        attach_tooltip(self.ai_chat_frame, lambda: self._ai_dot_tooltip_text)
+        attach_tooltip(self.ai_status_dot_lbl, lambda: self._ai_dot_tooltip_text)
+        attach_tooltip(self.ai_chat_btn, lambda: self._ai_dot_tooltip_text)
+        self._mascot_frame = self.ai_chat_frame
+        self._mascot_text_lbl = self.ai_chat_btn
+
         self.start_btn = ttk.Button(
-            container,
+            footer_right,
             text=t("start_pipeline_btn"),
             style="Primary.TButton",
             command=self.start_pipeline,
+            state=tk.DISABLED,
         )
-        self.start_btn.grid(row=12, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.start_btn.pack(side="left")
 
+        # 6. Processing log anchored cleanly at bottom with unobstructed scrollbars.
         log_frame = ttk.Frame(shell)
-        log_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        log_frame.grid(row=2, column=0, sticky="ew", pady=(5, 0))
         log_frame.columnconfigure(0, weight=1)
-        self.log_title_lbl = ttk.Label(log_frame, text=t("process_log_title"))
-        self.log_title_lbl.grid(row=0, column=0, sticky="w", pady=(0, 4))
+        self.log_title_lbl = ttk.Label(log_frame, text=t("process_log_title"), style="GroupLabel.TLabel")
+        self.log_title_lbl.grid(row=0, column=0, sticky="w", pady=(0, 2))
         self.log_widget = scrolledtext.ScrolledText(
-            log_frame, height=5, state=tk.DISABLED, font=("Consolas", 9)
+            log_frame,
+            height=4,
+            state=tk.DISABLED,
+            font=("Consolas", 9),
+            bg="#ffffff",
+            fg="#0f172a",
+            relief="solid",
+            bd=1,
         )
         self.log_widget.grid(row=1, column=0, sticky="ew")
 
-        self._setup_floating_mascot()
+        self._refresh_uniform_policy_badge()
+        self._refresh_ai_chat_status_dot()
 
     def open_business_chat_assistant(self):
         """Mở cửa sổ Hỏi AI nội bộ (Business Chat Assistant)."""
         current_lang = get_current_language()
-        history_root = None
-        try:
-            history_root = self._project_paths().history_root
-        except Exception:
-            history_root = None
         fiscal_year = None
         try:
             fiscal_year = self._current_fiscal_year()
         except Exception:
             fiscal_year = None
+        history_root = None
+        try:
+            history_root = self._project_paths(fiscal_year).history_root
+        except Exception:
+            history_root = None
         return OperationsBusinessChatDialog.open(
             self.root,
             current_lang,
             open_history=self.open_run_history,
+            history_root=history_root,
+            fiscal_year=fiscal_year,
+            on_cagent_auth_changed=self._refresh_ai_chat_status_dot,
         )
-
-    def _setup_floating_mascot(self):
-        """Tạo mascot robot 3D có bóng đổ chân thực dưới chân, hiệu ứng bay và có thể kéo thả (Draggable)."""
-        try:
-            bg_color = "#f0f0f0"
-            try:
-                raw_bg = self.root.cget("bg")
-                if raw_bg:
-                    bg_color = raw_bg
-            except Exception:
-                bg_color = "#f0f0f0"
-
-            canvas_w = 120
-            canvas_h = 115
-            self._mascot_canvas = tk.Canvas(
-                self.root,
-                width=canvas_w,
-                height=canvas_h,
-                bg=bg_color,
-                highlightthickness=0,
-                bd=0,
-                cursor="hand2",
-            )
-            self._mascot_frame = self._mascot_canvas
-            self._mascot_canvas.place(relx=1.0, rely=1.0, x=-16, y=-16, anchor="se")
-
-            def _build_3d_mascot_image(hovering: bool = False):
-                try:
-                    img_path = resource_path("assets/operations_ai_mascot.png")
-                    if not os.path.exists(img_path):
-                        return None
-                    from PIL import Image, ImageDraw, ImageFilter, ImageTk
-
-                    bg_rgb = (240, 240, 240)
-                    if isinstance(bg_color, str) and bg_color.startswith("#") and len(bg_color) == 7:
-                        bg_rgb = (
-                            int(bg_color[1:3], 16),
-                            int(bg_color[3:5], 16),
-                            int(bg_color[5:7], 16),
-                        )
-
-                    w, h = 90, 88
-                    base = Image.new("RGBA", (w, h), (*bg_rgb, 255))
-
-                    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-                    sdraw = ImageDraw.Draw(shadow)
-                    sy = 75 if hovering else 73
-                    sr_x = 24 if hovering else 21
-                    sr_y = 6 if hovering else 7
-                    s_alpha = 100 if hovering else 145
-                    sdraw.ellipse(
-                        [w // 2 - sr_x, sy - sr_y, w // 2 + sr_x, sy + sr_y],
-                        fill=(71, 85, 105, s_alpha),
-                    )
-                    shadow = shadow.filter(ImageFilter.GaussianBlur(3))
-                    base = Image.alpha_composite(base, shadow)
-
-                    robot_y = 2 if hovering else 6
-                    robot = Image.open(img_path).resize((64, 64), Image.Resampling.LANCZOS)
-                    base.paste(robot, (w // 2 - 32, robot_y), robot)
-
-                    return ImageTk.PhotoImage(base.convert("RGB"))
-                except Exception:
-                    return None
-
-            self._mascot_img_normal = _build_3d_mascot_image(hovering=False)
-            self._mascot_img_hover = _build_3d_mascot_image(hovering=True)
-            self._mascot_photo = self._mascot_img_normal
-
-            if self._mascot_img_normal:
-                self._mascot_canvas_img_id = self._mascot_canvas.create_image(
-                    canvas_w // 2, 68, image=self._mascot_img_normal, anchor="center"
-                )
-
-            def _draw_speech_bubble():
-                self._mascot_canvas.delete("bubble")
-                current_lang = get_current_language()
-                title = translate_for_language("operations_business_chat_title", current_lang)
-                bubble_text = f"✦ {title}"
-
-                bx = canvas_w // 2
-                bw = min(canvas_w - 4, max(68, len(bubble_text) * 7 + 16))
-                x1 = bx - bw // 2
-                y1 = 2
-                x2 = bx + bw // 2
-                y2 = 22
-
-                self._mascot_canvas.create_rectangle(
-                    x1 + 1, y1 + 1, x2 + 1, y2 + 1,
-                    fill="#cbd5e1", outline="", tags="bubble"
-                )
-                self._mascot_canvas.create_rectangle(
-                    x1, y1, x2, y2,
-                    fill="#0284c7", outline="#0369a1", tags="bubble"
-                )
-                self._mascot_canvas.create_polygon(
-                    bx - 4, y2, bx + 4, y2, bx, y2 + 4,
-                    fill="#0284c7", outline="", tags="bubble"
-                )
-                self._mascot_bubble_text_id = self._mascot_canvas.create_text(
-                    bx, (y1 + y2) // 2,
-                    text=bubble_text,
-                    fill="#ffffff",
-                    font=("Segoe UI", 8, "bold"),
-                    tags="bubble"
-                )
-
-            _draw_speech_bubble()
-            self._mascot_draw_bubble = _draw_speech_bubble
-
-            class _MascotTextProxy:
-                def __init__(proxy_self, parent_app):
-                    proxy_self._app = parent_app
-                def configure(proxy_self, text=""):
-                    if hasattr(proxy_self._app, "_mascot_draw_bubble"):
-                        proxy_self._app._mascot_draw_bubble()
-                def cget(proxy_self, key=""):
-                    current_lang = get_current_language()
-                    return f"✦ {translate_for_language('operations_business_chat_title', current_lang)}"
-
-            self._mascot_text_lbl = _MascotTextProxy(self)
-
-            self._mascot_drag = {"start_x": 0, "start_y": 0, "moved": False, "custom_pos": False}
-
-            def _clamp_mascot_position(target_x: int | None = None, target_y: int | None = None):
-                if not self._mascot_canvas.winfo_exists():
-                    return
-                root_w = max(100, self.root.winfo_width())
-                root_h = max(100, self.root.winfo_height())
-                frame_w = max(1, self._mascot_canvas.winfo_width() or canvas_w)
-                frame_h = max(1, self._mascot_canvas.winfo_height() or canvas_h)
-                cur_x = self._mascot_canvas.winfo_x() if target_x is None else target_x
-                cur_y = self._mascot_canvas.winfo_y() if target_y is None else target_y
-                max_x = max(10, root_w - frame_w - 10)
-                max_y = max(10, root_h - frame_h - 10)
-                new_x = max(10, min(max_x, cur_x))
-                new_y = max(10, min(max_y, cur_y))
-                self._mascot_canvas.place(x=new_x, y=new_y, relx=0, rely=0, anchor="nw")
-
-            def on_drag_start(event):
-                self._mascot_drag["start_x"] = event.x_root
-                self._mascot_drag["start_y"] = event.y_root
-                self._mascot_drag["moved"] = False
-                try:
-                    tk.Misc.lift(self._mascot_canvas)
-                except Exception:
-                    pass
-
-            def on_drag_motion(event):
-                dx = event.x_root - self._mascot_drag["start_x"]
-                dy = event.y_root - self._mascot_drag["start_y"]
-                if abs(dx) > 3 or abs(dy) > 3:
-                    self._mascot_drag["moved"] = True
-                self._mascot_drag["custom_pos"] = True
-                _clamp_mascot_position(
-                    self._mascot_canvas.winfo_x() + dx,
-                    self._mascot_canvas.winfo_y() + dy,
-                )
-                self._mascot_drag["start_x"] = event.x_root
-                self._mascot_drag["start_y"] = event.y_root
-
-            def on_root_configure(event):
-                if event.widget is self.root and self._mascot_drag.get("custom_pos"):
-                    _clamp_mascot_position()
-
-            self.root.bind("<Configure>", on_root_configure, add="+")
-
-            def on_drag_release(event):
-                if not self._mascot_drag["moved"]:
-                    self.open_business_chat_assistant()
-
-            def on_enter(_event):
-                if hasattr(self, "_mascot_canvas_img_id") and self._mascot_img_hover:
-                    self._mascot_canvas.itemconfig(self._mascot_canvas_img_id, image=self._mascot_img_hover)
-
-            def on_leave(_event):
-                if hasattr(self, "_mascot_canvas_img_id") and self._mascot_img_normal:
-                    self._mascot_canvas.itemconfig(self._mascot_canvas_img_id, image=self._mascot_img_normal)
-
-            self._mascot_canvas.bind("<Button-1>", on_drag_start)
-            self._mascot_canvas.bind("<B1-Motion>", on_drag_motion)
-            self._mascot_canvas.bind("<ButtonRelease-1>", on_drag_release)
-            self._mascot_canvas.bind("<Enter>", on_enter)
-            self._mascot_canvas.bind("<Leave>", on_leave)
-
-        except Exception:
-            pass
 
     def _on_language_selected(self, _event=None):
         selected_name = self.language_var.get()
@@ -2222,6 +2674,16 @@ class MPManagerApp:
             self.browse_template_file_btn.configure(text=t("btn_browse_file"))
         if hasattr(self, "browse_template_dir_btn"):
             self.browse_template_dir_btn.configure(text=t("btn_browse_dir"))
+        if hasattr(self, "browse_source_dir_btn"):
+            self.browse_source_dir_btn.configure(text=t("btn_browse_dir"))
+        if hasattr(self, "browse_headcount_source_dir_btn"):
+            self.browse_headcount_source_dir_btn.configure(text=t("btn_browse_dir"))
+        if hasattr(self, "user_guide_btn"):
+            self.user_guide_btn.configure(text=t("user_guide_btn"))
+        if hasattr(self, "action_inputs_lbl"):
+            self.action_inputs_lbl.configure(text=t("action_group_inputs_label"))
+        if hasattr(self, "action_config_lbl"):
+            self.action_config_lbl.configure(text=t("action_group_config_label"))
         if hasattr(self, "cost_source_lbl"):
             self.cost_source_lbl.configure(text=t("cost_source_dir_label"))
         if hasattr(self, "headcount_source_lbl"):
@@ -2266,6 +2728,9 @@ class MPManagerApp:
             self._refresh_headcount_source_status()
         if hasattr(self, "preflight_status"):
             self._refresh_preflight_status()
+        if hasattr(self, "uniform_policy_badge"):
+            self._apply_uniform_policy_badge_state(self._uniform_badge_state)
+        self._refresh_ai_chat_status_dot()
         if hasattr(self, "_mascot_text_lbl") and self._mascot_text_lbl is not None:
             self._mascot_text_lbl.configure(text=f"✦ {t('operations_business_chat_title')}")
         self._update_workflow_guide()
@@ -2297,9 +2762,8 @@ class MPManagerApp:
         self.log_widget.configure(state=tk.DISABLED)
 
     def install_content_package(self):
-        try:
-            fiscal_year = int(self.fiscal_year.get())
-        except (TypeError, ValueError):
+        fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+        if fiscal_year is None:
             messagebox.showerror(t("invalid_fiscal_year_title"), t("invalid_fiscal_year_msg"))
             return
         package_path = filedialog.askopenfilename(
@@ -2565,9 +3029,14 @@ class MPManagerApp:
             if validation_error:
                 messagebox.showerror(t("invalid_template_title"), validation_error)
                 return
-            self.template_path.set(path)
-            self._save_path_preference("template_path", path, "Selected FORM template")
-            self._reload_exchange_rate_from_template()
+            self._suspend_source_traces = True
+            try:
+                self.template_path.set(path)
+                self._save_path_preference("template_path", path, "Selected FORM template")
+                self._reload_exchange_rate_from_template()
+            finally:
+                self._suspend_source_traces = False
+            self._mark_preflight_stale()
 
     def browse_template_dir(self):
         current = self.template_path.get().strip()
@@ -2583,9 +3052,14 @@ class MPManagerApp:
             if validation_error:
                 messagebox.showerror(t("invalid_template_title"), validation_error)
                 return
-            self.template_path.set(path)
-            self._save_path_preference("template_path", path, "Selected FORM template directory")
-            self._reload_exchange_rate_from_template()
+            self._suspend_source_traces = True
+            try:
+                self.template_path.set(path)
+                self._save_path_preference("template_path", path, "Selected FORM template directory")
+                self._reload_exchange_rate_from_template()
+            finally:
+                self._suspend_source_traces = False
+            self._mark_preflight_stale()
 
     def open_uniform_policy_editor(
         self,
@@ -2593,6 +3067,26 @@ class MPManagerApp:
         target_var: tk.StringVar | None = None,
         parent: tk.Misc | None = None,
     ):
+        fiscal_year = self._current_fiscal_year()
+        current_editor = getattr(self, "_uniform_policy_editor", None)
+        if current_editor is not None:
+            try:
+                is_open = bool(current_editor.winfo_exists())
+            except tk.TclError:
+                is_open = False
+                self._uniform_policy_editor = None
+            if is_open and getattr(current_editor, "_fiscal_year", fiscal_year) != fiscal_year:
+                closer = getattr(current_editor, "_request_close", current_editor.destroy)
+                closer()
+                try:
+                    still_open = bool(current_editor.winfo_exists())
+                except tk.TclError:
+                    still_open = False
+                if still_open:
+                    self._focus_existing_editor("_uniform_policy_editor", parent=parent)
+                    return
+                self._uniform_policy_editor = None
+
         self._uniform_policy_target_var = target_var
         if self._focus_existing_editor("_uniform_policy_editor", parent=parent):
             existing = getattr(self, "_uniform_policy_editor", None)
@@ -2624,11 +3118,9 @@ class MPManagerApp:
 
                     parent.bind("<Destroy>", _on_modal_parent_destroy, add="+")
             return
-        from src.services.fiscal_run import resolve_uniform_policy_path
         from src.services.uniform_policy_store import shared_uniform_policy_path
         from src.ui.uniform_policy_dialog import build_uniform_policy_editor
 
-        fiscal_year = self._current_fiscal_year()
         paths = self._project_paths(fiscal_year)
         shared_path = shared_uniform_policy_path(fiscal_year, runtime_root=self.project.root_dir)
         current_policy = target_var.get().strip() if target_var is not None else (paths.uniform_policy_path or "")
@@ -2642,33 +3134,81 @@ class MPManagerApp:
             except tk.TclError:
                 self._uniform_policy_target_var = None
 
+        def _get_pinned_policy_path() -> str | None:
+            return self.project.configured_uniform_policy_path(fiscal_year)
+
         def _handle_saved(saved_path: str) -> None:
-            self.project.update_fiscal_paths(fiscal_year, uniform_policy_path=saved_path)
+            self.project.update_fiscal_paths(
+                fiscal_year,
+                uniform_policy_path=saved_path,
+                uniform_policy_prefer_shared=False,
+            )
             self.project.save()
             _set_active_target_var(saved_path)
+            self._refresh_uniform_policy_badge()
             self._mark_preflight_stale(force_refresh=True)
             self.log(f"Đã lưu bảng quy định đồng phục FY{fiscal_year}: {saved_path}")
 
         def _handle_published_lan(published_path: str) -> None:
-            auto_resolved = resolve_uniform_policy_path(fiscal_year, base_dir=self.project.root_dir)
+            try:
+                auto_resolved = resolve_uniform_policy_path(fiscal_year, base_dir=self.project.root_dir)
+            except ValueError:
+                auto_resolved = None
             matches_auto = bool(
                 auto_resolved
                 and os.path.normcase(os.path.abspath(auto_resolved))
                 == os.path.normcase(os.path.abspath(published_path))
             )
             stored_value = "" if matches_auto else published_path
-            self.project.update_fiscal_paths(fiscal_year, uniform_policy_path=stored_value)
+            self.project.update_fiscal_paths(
+                fiscal_year,
+                uniform_policy_path=stored_value,
+                uniform_policy_prefer_shared=matches_auto,
+            )
             self.project.save()
             _set_active_target_var(stored_value)
+            self._refresh_uniform_policy_badge()
             self._mark_preflight_stale(force_refresh=True)
             self.log(f"Đã xuất bảng quy định đồng phục FY{fiscal_year} lên LAN dùng chung: {published_path}")
 
+        def _handle_use_lan_default(lan_path: str) -> None:
+            try:
+                auto_resolved = resolve_uniform_policy_path(fiscal_year, base_dir=self.project.root_dir)
+            except ValueError:
+                auto_resolved = None
+            matches_auto = bool(
+                auto_resolved
+                and os.path.normcase(os.path.abspath(auto_resolved))
+                == os.path.normcase(os.path.abspath(lan_path))
+            )
+            stored_value = "" if matches_auto else lan_path
+            self.project.update_fiscal_paths(
+                fiscal_year,
+                uniform_policy_path=stored_value,
+                uniform_policy_prefer_shared=True,
+            )
+            self.project.save()
+            _set_active_target_var(stored_value)
+            self._refresh_uniform_policy_badge()
+            self._mark_preflight_stale(force_refresh=True)
+            self.log(f"Đã chuyển bảng quy định đồng phục FY{fiscal_year} sang dùng tự động theo LAN: {lan_path}")
+
+        def _handle_lan_reloaded(lan_path: str) -> None:
+            self._refresh_uniform_policy_badge()
+            self._mark_preflight_stale(force_refresh=True)
+            self.log(f"Đã tải lại bảng quy định đồng phục FY{fiscal_year} từ LAN: {lan_path}")
+
         def _handle_deleted(removed_path: str) -> None:
-            active = self._project_paths(fiscal_year).uniform_policy_path or ""
-            if active and os.path.normcase(os.path.realpath(active)) == os.path.normcase(os.path.realpath(removed_path)):
-                self.project.update_fiscal_paths(fiscal_year, uniform_policy_path="")
+            active = self.project.configured_uniform_policy_path(fiscal_year) or ""
+            if not active or os.path.normcase(os.path.realpath(active)) == os.path.normcase(os.path.realpath(removed_path)):
+                self.project.update_fiscal_paths(
+                    fiscal_year,
+                    uniform_policy_path="",
+                    uniform_policy_prefer_shared=True,
+                )
                 self.project.save()
             _set_active_target_var("")
+            self._refresh_uniform_policy_badge()
             self._mark_preflight_stale(force_refresh=True)
             self.log(f"Đã xóa bảng quy định đồng phục FY{fiscal_year}: {removed_path}")
 
@@ -2683,7 +3223,11 @@ class MPManagerApp:
             on_deleted=_handle_deleted,
             shared_policy_path=shared_path,
             on_published_lan=_handle_published_lan,
+            get_pinned_policy_path=_get_pinned_policy_path,
+            on_use_lan_default=_handle_use_lan_default,
+            on_lan_reloaded=_handle_lan_reloaded,
         )
+        editor._fiscal_year = fiscal_year  # type: ignore[attr-defined]
         editor.bind(
             "<Destroy>",
             lambda event, win=editor: setattr(self, "_uniform_policy_target_var", None)
@@ -2722,9 +3266,8 @@ class MPManagerApp:
                 self.log(f"Không lưu được thư mục nguồn nhân sự đã chọn: {exc}")
 
     def cleanup_headcount_database(self):
-        try:
-            fiscal_year = int(self.fiscal_year.get())
-        except (TypeError, ValueError):
+        fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+        if fiscal_year is None:
             messagebox.showerror(t("invalid_fiscal_year_title"), t("invalid_fiscal_year_msg"))
             return
 
@@ -2889,7 +3432,9 @@ class MPManagerApp:
             return
         conn = None
         try:
-            fiscal_year = int(self.fiscal_year.get())
+            fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+            if fiscal_year is None:
+                raise ValueError(t("invalid_fiscal_year_msg"))
             conn = get_connection(self._operational_database())
             create_schema(conn)
             review = review_headcount_time_sources(conn, source_dir, fiscal_year)
@@ -2967,8 +3512,8 @@ class MPManagerApp:
         if self._focus_existing_editor("_output_cost_row_order_editor"):
             return
         try:
-            fiscal_year = int(self.fiscal_year.get())
-            output_dir = self._project_paths(fiscal_year).output_dir
+            fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+            output_dir = self._project_paths(fiscal_year).output_dir if fiscal_year is not None else BASE_DIR
         except (TypeError, ValueError, AttributeError):
             output_dir = BASE_DIR
         selected_path = filedialog.askopenfilename(
@@ -3545,7 +4090,12 @@ class MPManagerApp:
         def load_rows() -> None:
             for item_id in tree.get_children():
                 tree.delete(item_id)
-            for row in read_source_manifest(source_dir, include_missing=True):
+            for row in read_source_manifest(
+                source_dir,
+                include_missing=True,
+                headcount_source_dir=self.headcount_source_dir.get().strip() or None,
+                fiscal_year=self._current_fiscal_year(),
+            ):
                 tree.insert(
                     "",
                     tk.END,
@@ -3717,6 +4267,7 @@ class MPManagerApp:
         else:
             summary = t("selected_cc_count", count=len(selected))
         self.cc_code_filter.set(summary)
+        self._update_workflow_guide()
 
     def _set_cc_choices(self, choices) -> None:
         """Refresh available CCs while retaining every still-valid selection."""
@@ -3923,10 +4474,13 @@ class MPManagerApp:
         self.log(t("auto_init_template", path=template))
         self.log(t("auto_init_source", path=self.source_dir.get() or BASE_DIR))
 
+        sync_db_path = self._operational_database()
+        sync_fiscal_year = self._current_fiscal_year()
+
         def run_sync():
             try:
-                db_path = self._operational_database()
-                fiscal_year = int(self.fiscal_year.get())
+                db_path = sync_db_path
+                fiscal_year = sync_fiscal_year
                 content_rules = load_runtime_content_rules(BASE_DIR, fiscal_year=fiscal_year)
                 load_all(
                     db_path=db_path,
@@ -4456,10 +5010,7 @@ class MPManagerApp:
     def open_headcount_editor(self):
         if self._focus_existing_editor("_legacy_headcount_editor"):
             return
-        try:
-            fiscal_year = int(self.fiscal_year.get())
-        except Exception:
-            fiscal_year = 2027
+        fiscal_year = self._current_fiscal_year()
 
         source_dir = resolve_manual_headcount_source_dir(self.source_dir.get() or BASE_DIR, base_dir=BASE_DIR)
         os.makedirs(source_dir, exist_ok=True)
@@ -4710,10 +5261,7 @@ class MPManagerApp:
     def open_headcount_editor_v2(self, selected_cc=None):
         if self._focus_existing_editor("_headcount_editor_v2"):
             return
-        try:
-            fiscal_year = int(self.fiscal_year.get())
-        except Exception:
-            fiscal_year = 2027
+        fiscal_year = self._current_fiscal_year()
         periods = get_required_headcount_periods(fiscal_year)
         fy_periods = set(get_fy_months(fiscal_year))
         editor = tk.Toplevel(self.root)
@@ -4781,16 +5329,27 @@ class MPManagerApp:
             frame, text=t("hc_v2_instruction"), font=("Segoe UI", 9, "italic"), justify="left", wraplength=1060
         )
         hc_instruction_lbl.pack(anchor="w", fill="x")
-        bind_dynamic_wraplength(canvas, (hc_instruction_lbl,), padding=28, min_wrap=280)
         top = ttk.Frame(frame); top.pack(fill="x", pady=8)
         ttk.Label(top,text=t("hc_v2_cc_label")).pack(side="left")
         cc_var=tk.StringVar(); cc_combo=ttk.Combobox(top,textvariable=cc_var,values=self._get_cc_choices(),width=42,state="readonly"); cc_combo.pack(side="left",padx=6)
         source_status=tk.StringVar(value=t("hc_v2_no_source")); ttk.Label(top,textvariable=source_status).pack(side="left",padx=8)
         bus_exp=tk.StringVar(value="0"); bus_vn=tk.StringVar(value="0"); bus_note=tk.StringVar()
+        bus_source_status = tk.StringVar(value=t("hc_v2_bus_source_none"))
         bus=ttk.LabelFrame(frame,text=t("hc_v2_bus_frame")); bus.pack(fill="x",pady=(0,8))
+        bus_inputs = ttk.Frame(bus); bus_inputs.pack(fill="x", pady=(2, 2))
         for label,var in ((t("hc_v2_bus_expat"),bus_exp),(t("hc_v2_bus_vn"),bus_vn)):
-            ttk.Label(bus,text=label).pack(side="left",padx=(8,4)); ttk.Entry(bus,textvariable=var,width=10).pack(side="left")
-        ttk.Label(bus,text=t("hc_v2_note")).pack(side="left",padx=(12,4)); ttk.Entry(bus,textvariable=bus_note).pack(side="left",fill="x",expand=True,padx=(0,8))
+            ttk.Label(bus_inputs,text=label).pack(side="left",padx=(8,4)); ttk.Entry(bus_inputs,textvariable=var,width=10).pack(side="left")
+        ttk.Label(bus_inputs,text=t("hc_v2_note")).pack(side="left",padx=(12,4)); ttk.Entry(bus_inputs,textvariable=bus_note).pack(side="left",fill="x",expand=True,padx=(0,8))
+        bus_source_lbl = ttk.Label(
+            bus,
+            textvariable=bus_source_status,
+            foreground="#475569",
+            font=("Segoe UI", 8, "italic"),
+            justify="left",
+            wraplength=1040,
+        )
+        bus_source_lbl.pack(anchor="w", fill="x", padx=8, pady=(0, 4))
+        bind_dynamic_wraplength(canvas, (hc_instruction_lbl, bus_source_lbl), padding=28, min_wrap=280)
         notebook=ttk.Notebook(frame); notebook.pack(fill="both",expand=True)
         people=ttk.Frame(notebook,padding=6); fixed=ttk.Frame(notebook,padding=6); overtime=ttk.Frame(notebook,padding=6)
         notebook.add(people, text=t("hc_v2_people_tab"))
@@ -4840,13 +5399,72 @@ class MPManagerApp:
                 time_vars[period][local_key].trace_add("write",lambda *_args,p=period,k=kind,t=total_var:update_time_total(p,k,t))
         for tab in (fixed,overtime): tab.columnconfigure(4,weight=1)
         def cc_code():
-            raw=cc_var.get().strip(); return raw.split(" - ")[0] if " - " in raw else raw
+            raw = cc_var.get().strip()
+            return raw.split(" - ")[0].strip() if " - " in raw else raw
+
+        def _format_bus_count(value) -> str:
+            number = float(value or 0)
+            return str(int(number)) if number.is_integer() else f"{number:g}"
+        def _active_bus_source_context() -> tuple[str, str]:
+            project_root = self.project.root_dir
+            selected_source = self.source_dir.get().strip() if hasattr(self, "source_dir") else ""
+            if not selected_source:
+                selected_source = self._project_paths(fiscal_year).source_dir
+            return selected_source, project_root
+
+        def _set_bus_source_label(source_kind: str, *, csv_path: str = "", db_path: str = "", error=None) -> None:
+            if source_kind == "csv":
+                bus_source_status.set(t("hc_v2_bus_source_csv", path=csv_path))
+                bus_source_lbl.configure(foreground="#166534")
+            elif source_kind == "db":
+                bus_source_status.set(t("hc_v2_bus_source_db", path=db_path))
+                bus_source_lbl.configure(foreground="#8A4B08")
+            elif source_kind == "error":
+                bus_source_status.set(t("hc_v2_bus_source_error", error=_friendly_error_message(error)))
+                bus_source_lbl.configure(foreground="#b91c1c")
+            else:
+                bus_source_status.set(t("hc_v2_bus_source_none"))
+                bus_source_lbl.configure(foreground="#475569")
+
+        def _snapshot_bus_state() -> tuple[str, str, str]:
+            return (
+                bus_exp.get().strip(),
+                bus_vn.get().strip(),
+                bus_note.get().strip(),
+            )
+
+        def _snapshot_period_state() -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+            month_snap = {
+                period: {
+                    field: values[field].get().strip()
+                    for field in ("expat", "staff", "worker", "g6_to_g5", "male", "female", "note")
+                }
+                for period, values in month_vars.items()
+            }
+            time_snap = {
+                period: {field: values[field].get().strip() for field in time_fields}
+                for period, values in time_vars.items()
+            }
+            return month_snap, time_snap
+
+        loaded_state: dict = {
+            "loading": False,
+            "cc": "",
+            "bus_exists": False,
+            "bus_source": "none",
+            "bus_values": ("0", "0", ""),
+            "bus_csv_error": None,
+            "month_values": {},
+            "time_values": {},
+        }
+
         def clear():
             for vals in month_vars.values():
                 for var in vals.values(): var.set("")
             for vals in time_vars.values():
                 for var in vals.values(): var.set("")
             bus_exp.set("0"); bus_vn.set("0"); bus_note.set("")
+            _set_bus_source_label("none")
         load_request = {"id": 0}
 
         def load_cc(*_):
@@ -4856,9 +5474,15 @@ class MPManagerApp:
             clear()
             cc = cc_code()
             if not cc:
+                loaded_state.update({"loading": False, "cc": ""})
                 source_status.set(t("hc_no_cc_selected"))
                 return
 
+            loaded_state.update({"loading": True, "cc": ""})
+            active_source_dir, project_root = _active_bus_source_context()
+            # Pre-create the per-FY project entry strictly on the UI thread before launching worker.
+            manual_db_path = self._manual_input_store(fiscal_year)
+            csv_path = bus_headcount_csv_path(active_source_dir, base_dir=project_root)
             source_status.set(t("hc_loading_cc", cc=cc))
             cc_combo.state(["disabled"])
             load_button.state(["disabled"])
@@ -4892,10 +5516,25 @@ class MPManagerApp:
                             (cc, *manual_periods),
                         ).fetchall()
                     }
+                    cc_key = normalize_cc_code(cc) or cc
                     busrow = manual_conn.execute(
-                        "SELECT * FROM fact_bus_headcount_drivers WHERE cc_code=? AND fiscal_year=?",
-                        (cc, fiscal_year),
+                        "SELECT * FROM fact_bus_headcount_drivers "
+                        "WHERE (CAST(cc_code AS TEXT)=? OR CAST(cc_code AS TEXT)=?) AND fiscal_year=? "
+                        "ORDER BY CASE WHEN CAST(cc_code AS TEXT)=? THEN 0 ELSE 1 END LIMIT 1",
+                        (cc_key, cc, fiscal_year, cc_key),
                     ).fetchone()
+                    db_bus = dict(busrow) if busrow else None
+                    bus_csv_error = None
+                    try:
+                        csv_bus_map = read_bus_headcount_csv(active_source_dir, base_dir=project_root)
+                    except (OSError, ValueError) as exc:
+                        bus_csv_error = exc
+                        resolved_bus, bus_source = None, "error"
+                    else:
+                        resolved_bus, bus_source = resolve_bus_headcount_record(
+                            csv_bus_map.get(cc_key),
+                            db_bus,
+                        )
                     timerows = [
                         dict(row) for row in source_conn.execute(
                             f"""SELECT * FROM fact_headcount_time_source
@@ -4924,7 +5563,11 @@ class MPManagerApp:
                     return {
                         "source_rows": source_rows,
                         "manual": manual,
-                        "busrow": dict(busrow) if busrow else None,
+                        "busrow": resolved_bus,
+                        "bus_source": bus_source,
+                        "bus_csv_path": csv_path,
+                        "bus_db_path": manual_db_path,
+                        "bus_csv_error": bus_csv_error,
                         "timerows": timerows,
                         "time_overrides": time_overrides,
                         "transitions": transitions,
@@ -4941,6 +5584,7 @@ class MPManagerApp:
                 cc_combo.state(["!disabled"])
                 load_button.state(["!disabled"])
                 if error is not None:
+                    loaded_state.update({"loading": False, "cc": ""})
                     source_status.set(t("hc_load_error", cc=cc, error=_friendly_error_message(error)))
                     return
                 for row in result["source_rows"]:
@@ -4963,9 +5607,15 @@ class MPManagerApp:
                     values["note"].set(row["description"] or "")
                 busrow = result["busrow"]
                 if busrow:
-                    bus_exp.set(f"{float(busrow['bus_expat_count'] or 0):g}")
-                    bus_vn.set(f"{float(busrow['bus_vietnamese_count'] or 0):g}")
+                    bus_exp.set(_format_bus_count(busrow["bus_expat_count"]))
+                    bus_vn.set(_format_bus_count(busrow["bus_vietnamese_count"]))
                     bus_note.set(busrow["description"] or "")
+                _set_bus_source_label(
+                    result["bus_source"],
+                    csv_path=result["bus_csv_path"],
+                    db_path=result["bus_db_path"],
+                    error=result["bus_csv_error"],
+                )
                 for row in result["timerows"]:
                     period = row["period"]
                     if period in time_vars:
@@ -4978,6 +5628,17 @@ class MPManagerApp:
                 for period, row in result["transitions"].items():
                     if period in month_vars:
                         month_vars[period]["g6_to_g5"].set(f"{float(row['transition_count'] or 0):g}")
+                month_snap, time_snap = _snapshot_period_state()
+                loaded_state.update({
+                    "loading": False,
+                    "cc": cc,
+                    "bus_exists": busrow is not None,
+                    "bus_source": result["bus_source"],
+                    "bus_values": _snapshot_bus_state(),
+                    "bus_csv_error": result["bus_csv_error"],
+                    "month_values": month_snap,
+                    "time_values": time_snap,
+                })
                 source_status.set(
                     t("hc_has_source_data", count=len(result['source_rows']), fy=fiscal_year)
                     if result["source_rows"]
@@ -5000,63 +5661,149 @@ class MPManagerApp:
             return float(value)
         def save():
             cc = cc_code()
-            if not cc:
+            if not cc or loaded_state["loading"] or loaded_state["cc"] != cc:
                 return
+            baseline_period = periods[0]
             try:
                 be = nonneg(bus_exp.get(), t("event_name_bus_jp"))
                 bv = nonneg(bus_vn.get(), t("event_name_bus_vn"))
-                month_values = {
-                    period: {
-                        "expat": values["expat"].get(),
-                        "staff": values["staff"].get(),
-                        "worker": values["worker"].get(),
-                        "male": values["male"].get(),
-                        "female": values["female"].get(),
-                        "description": values["note"].get(),
-                    }
-                    for period, values in month_vars.items()
-                }
-                _, headcount_errors = validate_headcount_save_period_rows(
-                    periods,
-                    month_values,
-                    {period: (t("hc_val_month_label", month=int(period[-2:])) if period in fy_periods else t("hc_val_baseline_label", period=period)) for period in periods},
+                bus_note_text = bus_note.get().strip()
+                current_bus = (_format_bus_count(be), _format_bus_count(bv), bus_note_text)
+                bus_dirty = current_bus != loaded_state["bus_values"]
+                current_month_snap, current_time_snap = _snapshot_period_state()
+                period_dirty = (
+                    current_month_snap != loaded_state["month_values"]
+                    or current_time_snap != loaded_state["time_values"]
                 )
-                if headcount_errors:
-                    messagebox.showerror(
-                        t("invalid_data_title"), format_headcount_save_errors(headcount_errors), parent=editor
+                baseline = month_vars[baseline_period]
+                baseline_blank = not any(
+                    str(baseline[field].get() or "").strip()
+                    for field in ("expat", "staff", "worker")
+                )
+                bus_only_save = bus_dirty and not period_dirty and baseline_blank
+                time_payload: dict[str, dict[str, str]] = {}
+                transition_payload: dict[str, str] = {}
+                if not bus_only_save:
+                    month_values = {
+                        period: {
+                            "expat": values["expat"].get(),
+                            "staff": values["staff"].get(),
+                            "worker": values["worker"].get(),
+                            "male": values["male"].get(),
+                            "female": values["female"].get(),
+                            "description": values["note"].get(),
+                        }
+                        for period, values in month_vars.items()
+                    }
+                    _, headcount_errors = validate_headcount_save_period_rows(
+                        periods,
+                        month_values,
+                        {period: (t("hc_val_month_label", month=int(period[-2:])) if period in fy_periods else t("hc_val_baseline_label", period=period)) for period in periods},
                     )
-                    return
+                    if headcount_errors:
+                        messagebox.showerror(
+                            t("invalid_data_title"), format_headcount_save_errors(headcount_errors), parent=editor
+                        )
+                        return
+                    time_payload = {p: {f: v[f].get() for f in time_fields} for p, v in time_vars.items()}
+                    transition_payload = {p: v["g6_to_g5"].get() for p, v in month_vars.items() if p in fy_periods}
+                    normalize_manual_time_rows(get_fy_months(fiscal_year), time_payload)
+                    normalize_manual_g6_to_g5_transitions(fiscal_year, transition_payload)
             except ValueError as exc:
                 messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc), parent=editor)
                 return
-            conn=get_connection(self._manual_input_store(fiscal_year)); create_schema(conn)
+
+            active_source_dir, project_root = _active_bus_source_context()
+            manual_db_path = self._manual_input_store(fiscal_year)
+            bus_cc_key = normalize_cc_code(cc) or cc
+            saved_csv_path = ""
+            conn = get_connection(manual_db_path)
+            create_schema(conn)
             try:
                 with conn:
-                    conn.execute("INSERT INTO fact_bus_headcount_drivers(cc_code,fiscal_year,bus_expat_count,bus_vietnamese_count,source,description) VALUES(?,?,?,?,'manual',?) ON CONFLICT(cc_code) DO UPDATE SET fiscal_year=excluded.fiscal_year,bus_expat_count=excluded.bus_expat_count,bus_vietnamese_count=excluded.bus_vietnamese_count,description=excluded.description",(cc,fiscal_year,be,bv,bus_note.get().strip()))
-                    baseline_period = periods[0]
-                    baseline = month_vars[baseline_period]
-                    expat = nonneg(baseline["expat"].get(), f"{t('hc_field_expat_short')} {baseline_period}")
-                    staff = nonneg(baseline["staff"].get(), f"{t('hc_field_staff_short')} {baseline_period}")
-                    worker = nonneg(baseline["worker"].get(), f"{t('hc_field_worker_short')} {baseline_period}")
-                    save_manual_baseline_override(conn,fiscal_year,cc,expat,staff,worker,baseline["note"].get().strip())
-                    for period, v in month_vars.items():
-                        if period not in fy_periods:
-                            continue
-                        male = nonneg(v["male"].get(), f"{t('hc_field_male_short')} {period}") if period.endswith("12") else 0
-                        female = nonneg(v["female"].get(), f"{t('hc_field_female_short')} {period}") if period.endswith("12") else 0
-                        note = v["note"].get().strip()
-                        conn.execute("DELETE FROM fact_monthly_headcount WHERE cc_code=? AND period=? AND source='manual'",(cc,period))
-                        if male or female or note:
-                            conn.execute("INSERT INTO fact_monthly_headcount(period,cc_code,headcount_all,headcount_expat,headcount_staff,headcount_worker,headcount_male,headcount_female,source,description) VALUES(?,?,0,0,0,0,?,?,'manual',?)",(period,cc,male,female,note))
-                    save_manual_time_overrides(conn,fiscal_year,cc,{p: {f: v[f].get() for f in time_fields} for p, v in time_vars.items()})
-                    save_manual_g6_to_g5_transitions(conn,fiscal_year,cc,{p: v["g6_to_g5"].get() for p, v in month_vars.items() if p in fy_periods})
+                    if bus_dirty:
+                        if bus_cc_key != cc:
+                            conn.execute(
+                                "DELETE FROM fact_bus_headcount_drivers WHERE CAST(cc_code AS TEXT)=? AND fiscal_year=?",
+                                (cc, fiscal_year),
+                            )
+                        conn.execute(
+                            "INSERT INTO fact_bus_headcount_drivers(cc_code,fiscal_year,bus_expat_count,bus_vietnamese_count,source,description) "
+                            "VALUES(?,?,?,?,'manual',?) "
+                            "ON CONFLICT(cc_code) DO UPDATE SET "
+                            "fiscal_year=excluded.fiscal_year,"
+                            "bus_expat_count=excluded.bus_expat_count,"
+                            "bus_vietnamese_count=excluded.bus_vietnamese_count,"
+                            "source='manual',"
+                            "description=excluded.description,"
+                            "created_at=CURRENT_TIMESTAMP",
+                            (bus_cc_key, fiscal_year, be, bv, bus_note_text),
+                        )
+                    if not bus_only_save:
+                        expat = nonneg(baseline["expat"].get(), f"{t('hc_field_expat_short')} {baseline_period}")
+                        staff = nonneg(baseline["staff"].get(), f"{t('hc_field_staff_short')} {baseline_period}")
+                        worker = nonneg(baseline["worker"].get(), f"{t('hc_field_worker_short')} {baseline_period}")
+                        save_manual_baseline_override(conn,fiscal_year,cc,expat,staff,worker,baseline["note"].get().strip())
+                        for period, v in month_vars.items():
+                            if period not in fy_periods:
+                                continue
+                            male = nonneg(v["male"].get(), f"{t('hc_field_male_short')} {period}") if period.endswith("12") else 0
+                            female = nonneg(v["female"].get(), f"{t('hc_field_female_short')} {period}") if period.endswith("12") else 0
+                            note = v["note"].get().strip()
+                            conn.execute("DELETE FROM fact_monthly_headcount WHERE cc_code=? AND period=? AND source='manual'",(cc,period))
+                            if male or female or note:
+                                conn.execute("INSERT INTO fact_monthly_headcount(period,cc_code,headcount_all,headcount_expat,headcount_staff,headcount_worker,headcount_male,headcount_female,source,description) VALUES(?,?,0,0,0,0,?,?,'manual',?)",(period,cc,male,female,note))
+                        save_manual_time_overrides(conn,fiscal_year,cc,time_payload)
+                        save_manual_g6_to_g5_transitions(conn,fiscal_year,cc,transition_payload)
+                    if bus_dirty:
+                        saved_csv_path = upsert_bus_headcount_csv(
+                            active_source_dir,
+                            cc,
+                            int(be),
+                            int(bv),
+                            bus_note_text,
+                            base_dir=project_root,
+                        )
             except ValueError as exc:
                 conn.rollback()
                 messagebox.showerror(t("invalid_data_title"), _friendly_error_message(exc), parent=editor)
                 return
+            except OSError as exc:
+                conn.rollback()
+                messagebox.showerror(t("hc_v2_bus_save_error_title"), _friendly_error_message(exc), parent=editor)
+                return
             finally:
                 conn.close()
-            messagebox.showinfo(t("save_success_title"), t("headcount_save_success_msg"), parent=editor)
+
+            if bus_dirty:
+                bus_exp.set(current_bus[0])
+                bus_vn.set(current_bus[1])
+                bus_note.set(current_bus[2])
+                loaded_state["bus_exists"] = True
+                loaded_state["bus_source"] = "csv"
+                loaded_state["bus_values"] = current_bus
+                loaded_state["bus_csv_error"] = None
+                _set_bus_source_label("csv", csv_path=saved_csv_path)
+            if not bus_only_save:
+                loaded_state["month_values"] = current_month_snap
+                loaded_state["time_values"] = current_time_snap
+
+            if bus_only_save:
+                message = t(
+                    "headcount_bus_only_save_success_msg",
+                    db_path=manual_db_path,
+                    csv_path=saved_csv_path,
+                    period=baseline_period,
+                )
+            elif bus_dirty:
+                message = t(
+                    "headcount_save_with_bus_success_msg",
+                    db_path=manual_db_path,
+                    csv_path=saved_csv_path,
+                )
+            else:
+                message = t("headcount_save_without_bus_success_msg", db_path=manual_db_path)
+            messagebox.showinfo(t("save_success_title"), message, parent=editor)
 
         cc_combo.bind("<<ComboboxSelected>>",load_cc)
         if cc_combo["values"]:
@@ -5066,10 +5813,7 @@ class MPManagerApp:
     def open_event_driver_editor(self):
         if self._focus_existing_editor("_event_driver_editor"):
             return
-        try:
-            fiscal_year = int(self.fiscal_year.get())
-        except Exception:
-            fiscal_year = 2027
+        fiscal_year = self._current_fiscal_year()
 
         source_dir = self.source_dir.get() or BASE_DIR
         os.makedirs(source_dir, exist_ok=True)
@@ -5491,10 +6235,11 @@ class MPManagerApp:
         return self._project_paths().output_dir
 
     def _current_fiscal_year(self) -> int:
-        try:
-            return int(self.fiscal_year.get())
-        except Exception:
-            return 2027
+        parsed = _parse_valid_fiscal_year(self.fiscal_year.get())
+        if parsed is not None:
+            return parsed
+        fallback = _parse_valid_fiscal_year(getattr(self, "_auto_path_fiscal_year", None))
+        return fallback if fallback is not None else _default_fiscal_year()
 
     def _read_missing_inputs(self) -> list[dict[str, str]]:
         missing_path = os.path.join(
@@ -5558,6 +6303,10 @@ class MPManagerApp:
             "open_proj_btn",
             "create_proj_btn",
             "config_proj_btn",
+            "browse_template_file_btn",
+            "browse_template_dir_btn",
+            "browse_source_dir_btn",
+            "browse_headcount_source_dir_btn",
             "fiscal_year_entry",
             "exchange_rate_entry",
             "template_path_entry",
@@ -5567,6 +6316,9 @@ class MPManagerApp:
             widget = getattr(self, attribute_name, None)
             if widget is not None:
                 widget.configure(state=state)
+        lang_combo = getattr(self, "lang_combo", None)
+        if lang_combo is not None:
+            lang_combo.configure(state=tk.DISABLED if busy else "readonly")
         for button, _key in getattr(self, "action_buttons", ()):
             button.configure(state=state)
         if hasattr(self, "start_btn"):
@@ -5574,15 +6326,17 @@ class MPManagerApp:
 
     def start_pipeline(self):
         try:
-            fiscal_year = int(self.fiscal_year.get())
+            fiscal_year = _parse_valid_fiscal_year(self.fiscal_year.get())
+            if fiscal_year is None:
+                raise ValueError(t("invalid_fiscal_year_msg"))
             exchange_rate = validate_exchange_rate(self.exchange_rate.get())
 
             selected_ccs = self._parse_selected_cc_codes()
             all_cost_centers = self._all_cost_centers_selected()
             run_targets: tuple[str | None, ...] = (None,) if all_cost_centers else selected_ccs
 
-            template = self.template_path.get()
-            source = self.source_dir.get()
+            template = self.template_path.get().strip()
+            source = self.source_dir.get().strip()
             template_error = _validate_selected_template(template, fiscal_year)
             if template_error:
                 messagebox.showerror(t("invalid_template_title"), template_error)
@@ -5631,13 +6385,26 @@ class MPManagerApp:
                 )
                 return
             paths = self._project_paths(fiscal_year)
+            try:
+                resolved_uniform_policy = resolve_uniform_policy_path(
+                    fiscal_year,
+                    paths.uniform_policy_path,
+                    base_dir=self.project.root_dir,
+                )
+            except ValueError as exc:
+                messagebox.showerror(
+                    t("source_not_verified_title"),
+                    _friendly_error_message(exc),
+                )
+                self._mark_preflight_stale()
+                return
             signature = _preflight_approval_signature(
                 fiscal_year,
                 template,
                 source,
                 headcount_source,
                 exchange_rate,
-                paths.uniform_policy_path,
+                resolved_uniform_policy,
                 paths.manual_input_store,
                 self._operational_database(),
             )

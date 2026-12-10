@@ -11,7 +11,9 @@ Implements internal contract specs/002-ai-operations-assistant/contracts/cagent-
 
 from __future__ import annotations
 
+import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,6 +24,15 @@ import urllib.error
 import urllib.request
 import uuid
 
+from src.services.cagent_session import (
+    extract_base_url,
+    get_last_auth_state,
+    get_valid_access_token,
+    is_transient_transport_error,
+    load_session,
+    mask_secrets,
+    refresh_cagent_token,
+)
 from src.services.i18n import translate_for_language
 from src.services.operations_ai_packet import build_cagent_guidance_packet
 from src.services.operations_ai_provider import (
@@ -38,7 +49,9 @@ from src.services.operations_case_service import OperationalCase
 # Transport signature for testing: (url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, dict[str, str], bytes]
 TransportFunc = Callable[[str, dict[str, str], bytes, float], tuple[int, dict[str, str], bytes]]
 
-MAX_RESPONSE_BYTES = 64 * 1024  # 64 KB max response size
+LOGGER = logging.getLogger(__name__)
+MAX_RESPONSE_BYTES = 64 * 1024  # 64 KB max response size (Flow A cagent-guidance/v1)
+MAX_CHAT_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB max response size (Flow B chat prediction)
 
 
 class CagentHttpClient:
@@ -430,10 +443,12 @@ def request_cagent_chat_guidance(
     chat_id: str | None = None,
     history: list[dict[str, str]] | None = None,
     endpoint_url: str | None = None,
-    timeout: float = 30.0,
+    timeout: float = 60.0,
     transport: Any | None = None,
+    session_file: Path | str | None = None,
+    retry_backoff_seconds: float = 0.25,
 ) -> CagentGuidanceResult:
-    """Send a question with local business context and chat history to the KDTVN C-Agent Prediction API."""
+    """Send an authenticated question with context/history to the KDTVN C-Agent Prediction API."""
     cleaned_question = str(question or "").strip()
     if not cleaned_question:
         return CagentGuidanceResult(
@@ -443,10 +458,8 @@ def request_cagent_chat_guidance(
         )
 
     language_name = {"vi": "Tiếng Việt", "ja": "日本語", "en": "English"}.get(language, "Tiếng Việt")
-
     context_str = str(local_context or "").strip()
 
-    # Xây dựng ngữ cảnh các lượt trò chuyện gần nhất
     history_context = ""
     if history:
         history_lines = []
@@ -458,33 +471,56 @@ def request_cagent_chat_guidance(
         if history_lines:
             history_context = "Lịch sử cuộc trò chuyện trước đó:\n" + "\n".join(history_lines)
 
-    prompt_parts = []
-    # Định nghĩa cốt lõi của hệ thống để AI không nhầm lẫn thuật ngữ
-    system_knowledge = (
+    prompt_parts = [
         "Định nghĩa hệ thống & thuật ngữ nghiệp vụ MP2027:\n"
         "- MP2027 là phần mềm Windows phục vụ lập kế hoạch ngân sách và phân bổ chi phí kế hoạch tổng thể.\n"
         "- 'MP' là viết tắt của 'Master Plan' (Kế hoạch tổng thể / Kế hoạch chi phí và ngân sách trung hạn), "
         "tuyệt đối KHÔNG PHẢI 'Man Power', 'Member of Parliament' hay 'Military Police'."
-    )
-    prompt_parts.append(system_knowledge)
+    ]
     if history_context:
         prompt_parts.append(history_context)
     if context_str:
         prompt_parts.append(f"Ngữ cảnh tài liệu nghiệp vụ nội bộ MP2027:\n{context_str}")
-    prompt_parts.append(f"Dựa vào các thông tin và ngữ cảnh trên, hãy trả lời câu hỏi sau của người dùng bằng {language_name}:\n{cleaned_question}")
-
+    prompt_parts.append(
+        f"Dựa vào các thông tin và ngữ cảnh trên, hãy trả lời câu hỏi sau của người dùng bằng {language_name}:\n{cleaned_question}"
+    )
     full_prompt = "\n\n".join(prompt_parts)
 
-    target_url = endpoint_url or os.environ.get("CAGENT_API_URL", "").strip() or DEFAULT_CAGENT_PREDICTION_URL
+    target_url = str(endpoint_url or os.environ.get("CAGENT_API_URL", "").strip() or DEFAULT_CAGENT_PREDICTION_URL).strip()
+    base_url = extract_base_url(target_url)
+    eff_timeout = max(1.0, float(timeout))
+    auth_timeout = min(15.0, eff_timeout)
+    start_time = time.time()
+
+    access_token = get_valid_access_token(
+        base_url=base_url,
+        session_file=session_file,
+        timeout_seconds=auth_timeout,
+    )
+    if not access_token:
+        auth_state = get_last_auth_state(session_file=session_file)
+        return CagentGuidanceResult(
+            status="unavailable",
+            provider_label="C-Agent (KDTVN AI)",
+            limitation=translate_for_language("operations_assistant_ai_unavailable", language),
+            request_started_at=start_time,
+            auth_state=auth_state,
+        )
+
+    used_secrets: list[str] = [access_token]
+    initial_session = load_session(session_file=session_file)
+    if initial_session and initial_session.refresh_token:
+        used_secrets.append(initial_session.refresh_token)
+
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": "MP2027-OperationsAssistant/1.0",
+        "Authorization": f"Bearer {access_token}",
     }
     payload_dict: dict[str, Any] = {"question": full_prompt}
     if chat_id:
         payload_dict["chatId"] = str(chat_id).strip()
-    start_time = time.time()
     try:
         payload_bytes = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
     except Exception:
@@ -495,72 +531,150 @@ def request_cagent_chat_guidance(
             request_started_at=start_time,
         )
 
-    status_code = 500
-    resp_bytes = b""
+    def _unavailable(state: str) -> CagentGuidanceResult:
+        return CagentGuidanceResult(
+            status="unavailable",
+            provider_label="C-Agent (KDTVN AI)",
+            limitation=translate_for_language("operations_assistant_ai_unavailable", language),
+            request_started_at=start_time,
+            auth_state=state,
+        )
 
-    try:
-        if transport is not None:
-            t_res = transport(target_url, headers, payload_bytes, float(timeout))
-            if len(t_res) == 3:
-                status_code, _, resp_bytes = t_res
-            else:
-                status_code, resp_bytes = t_res
-        else:
-            req = urllib.request.Request(
-                target_url,
-                data=payload_bytes,
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-                status_code = resp.getcode()
-                resp_bytes = resp.read(MAX_RESPONSE_BYTES + 1)
-    except (socket.timeout, TimeoutError):
+    def _failed() -> CagentGuidanceResult:
+        return CagentGuidanceResult(
+            status="failed",
+            provider_label="C-Agent (KDTVN AI)",
+            limitation=translate_for_language("operations_assistant_ai_failed", language),
+            request_started_at=start_time,
+        )
+
+    def _timed_out() -> CagentGuidanceResult:
         return CagentGuidanceResult(
             status="timed_out",
             provider_label="C-Agent (KDTVN AI)",
             limitation=translate_for_language("operations_assistant_ai_timed_out", language),
             request_started_at=start_time,
         )
-    except urllib.error.HTTPError as err:
-        if err.code in (401, 403):
-            return CagentGuidanceResult(
-                status="unavailable",
-                provider_label="C-Agent (KDTVN AI)",
-                limitation=translate_for_language("operations_assistant_ai_unavailable", language),
-                request_started_at=start_time,
-            )
-        return CagentGuidanceResult(
-            status="failed",
-            provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_failed", language),
-            request_started_at=start_time,
+
+    def _try_refresh_after_401() -> str | None:
+        nonlocal access_token
+        ok_ref, ref_msg = refresh_cagent_token(
+            base_url=base_url,
+            timeout_seconds=auth_timeout,
+            session_file=session_file,
+            force=True,
+            failed_access_token=access_token,
         )
-    except Exception:
-        return CagentGuidanceResult(
-            status="failed",
-            provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_failed", language),
-            request_started_at=start_time,
+        if not ok_ref:
+            LOGGER.warning("C-Agent 401 refresh rejected/failed: %s", mask_secrets(ref_msg, used_secrets))
+            return None
+        renewed = load_session(session_file=session_file)
+        if not renewed or not renewed.access_token:
+            return None
+        access_token = renewed.access_token
+        used_secrets.append(access_token)
+        if renewed.refresh_token:
+            used_secrets.append(renewed.refresh_token)
+        return access_token
+
+    def _send_once(req_headers: dict[str, str]) -> tuple[int, bytes]:
+        if transport is not None:
+            t_res = transport(target_url, dict(req_headers), payload_bytes, eff_timeout)
+            if len(t_res) == 3:
+                code, _, body = t_res
+            else:
+                code, body = t_res
+            return int(code), bytes(body or b"")
+        req = urllib.request.Request(
+            target_url,
+            data=payload_bytes,
+            headers=req_headers,
+            method="POST",
         )
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+            return int(resp.getcode() or 0), resp.read(MAX_CHAT_RESPONSE_BYTES + 1)
+
+    status_code = 500
+    resp_bytes = b""
+    did_auth_retry = False
+    did_transport_retry = False
+    backoff = min(0.5, max(0.0, float(retry_backoff_seconds)))
+
+    while True:
+        try:
+            status_code, resp_bytes = _send_once(headers)
+        except (socket.timeout, TimeoutError):
+            return _timed_out()
+        except urllib.error.HTTPError as err:
+            code = int(getattr(err, "code", 0) or 0)
+            if code == 401 and not did_auth_retry:
+                did_auth_retry = True
+                new_token = _try_refresh_after_401()
+                if new_token:
+                    headers["Authorization"] = f"Bearer {new_token}"
+                    continue
+                err_state = get_last_auth_state(session_file=session_file)
+                return _unavailable("transient_error" if err_state == "transient_error" else "session_expired")
+            if code in (401, 403):
+                return _unavailable("session_expired")
+            if code in (502, 503) and not did_transport_retry:
+                did_transport_retry = True
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+            LOGGER.warning("C-Agent chat prediction HTTP %s: %s", code, mask_secrets(str(err), used_secrets))
+            return _failed()
+        except urllib.error.URLError as err:
+            if isinstance(getattr(err, "reason", None), (socket.timeout, TimeoutError)):
+                return _timed_out()
+            if is_transient_transport_error(err) and not did_transport_retry:
+                did_transport_retry = True
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+            LOGGER.warning("C-Agent chat prediction URLError: %s", mask_secrets(str(err), used_secrets))
+            return _failed()
+        except (ConnectionResetError, http.client.RemoteDisconnected, BrokenPipeError, ConnectionAbortedError) as err:
+            if not did_transport_retry:
+                did_transport_retry = True
+                if backoff > 0:
+                    time.sleep(backoff)
+                continue
+            LOGGER.warning("C-Agent chat prediction connection error: %s", mask_secrets(str(err), used_secrets))
+            return _failed()
+        except Exception as err:
+            LOGGER.warning("C-Agent chat prediction unexpected error: %s", mask_secrets(str(err), used_secrets))
+            return _failed()
+
+        if status_code == 401 and not did_auth_retry:
+            did_auth_retry = True
+            new_token = _try_refresh_after_401()
+            if new_token:
+                headers["Authorization"] = f"Bearer {new_token}"
+                continue
+            err_state = get_last_auth_state(session_file=session_file)
+            return _unavailable("transient_error" if err_state == "transient_error" else "session_expired")
+        if status_code in (401, 403):
+            return _unavailable("session_expired")
+        if status_code in (502, 503) and not did_transport_retry:
+            did_transport_retry = True
+            if backoff > 0:
+                time.sleep(backoff)
+            continue
+        break
 
     if status_code != 200 or not resp_bytes:
-        return CagentGuidanceResult(
-            status="failed",
-            provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_failed", language),
-            request_started_at=start_time,
-        )
+        return _failed()
+
+    if len(resp_bytes) > MAX_CHAT_RESPONSE_BYTES:
+        LOGGER.warning("C-Agent chat response exceeded %d bytes cap.", MAX_CHAT_RESPONSE_BYTES)
+        return _failed()
 
     try:
         resp_json = json.loads(resp_bytes.decode("utf-8", errors="replace"))
-    except Exception:
-        return CagentGuidanceResult(
-            status="failed",
-            provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_failed", language),
-            request_started_at=start_time,
-        )
+    except Exception as err:
+        LOGGER.warning("C-Agent chat returned invalid JSON: %s", mask_secrets(str(err), used_secrets))
+        return _failed()
 
     raw_answer = ""
     if isinstance(resp_json, dict):
@@ -570,12 +684,9 @@ def request_cagent_chat_guidance(
 
     answer = _clean_cagent_text(str(raw_answer or "").strip())
     if not answer:
-        return CagentGuidanceResult(
-            status="failed",
-            provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_failed", language),
-            request_started_at=start_time,
-        )
+        return _failed()
+    if len(answer) > MAX_ANSWER_LENGTH:
+        answer = answer[:MAX_ANSWER_LENGTH]
 
     return CagentGuidanceResult(
         status="ready",

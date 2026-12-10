@@ -783,8 +783,24 @@ def detect_fiscal_year(path: str | os.PathLike[str]) -> int | None:
     return inspect_fiscal_year_evidence(path).resolved_fiscal_year
 
 
-def _manifest_sources(source_dir: str, category: str) -> tuple[str, ...]:
-    return tuple(str(Path(path).resolve()) for path in resolve_manifest_files(source_dir, category))
+def _manifest_sources(
+    source_dir: str,
+    category: str,
+    *,
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
+) -> tuple[str, ...]:
+    files = (
+        resolve_manifest_files(source_dir, category)
+        if headcount_source_dir is None and fiscal_year is None
+        else resolve_manifest_files(
+            source_dir,
+            category,
+            headcount_source_dir=headcount_source_dir,
+            fiscal_year=fiscal_year,
+        )
+    )
+    return tuple(str(Path(path).resolve()) for path in files)
 
 
 def resolve_annual_sources(context: FiscalRunContext) -> dict[str, tuple[str, ...]]:
@@ -794,13 +810,23 @@ def resolve_annual_sources(context: FiscalRunContext) -> dict[str, tuple[str, ..
         if category == "uniform_policy":
             sources[category] = (context.uniform_policy_path,) if context.uniform_policy_path else ()
         else:
-            sources[category] = _manifest_sources(context.source_dir, category)
+            sources[category] = _manifest_sources(
+                context.source_dir,
+                category,
+                headcount_source_dir=context.headcount_source_dir,
+                fiscal_year=context.fiscal_year,
+            )
     return sources
 
 
 def resolve_ordered_sources(context: FiscalRunContext) -> tuple[dict[str, object], ...]:
     """Return the ordered annual manifest as immutable run provenance."""
-    entries = read_source_manifest(context.source_dir, include_missing=True)
+    entries = read_source_manifest(
+        context.source_dir,
+        include_missing=True,
+        headcount_source_dir=context.headcount_source_dir,
+        fiscal_year=context.fiscal_year,
+    )
     result: list[dict[str, object]] = []
     for entry in entries:
         path = str(entry.get("_path", ""))
@@ -1167,6 +1193,35 @@ def _validate_manual_input_store(context: FiscalRunContext) -> str | None:
     return None
 
 
+def _is_valid_exchange_rate(value: object) -> bool:
+    """Validate USD/VND rate strictly without accepting bool, NaN, infinity, or out-of-range values."""
+    if isinstance(value, bool):
+        return False
+    try:
+        excel_helpers.validate_exchange_rate(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _validate_bus_headcount_csv(context: FiscalRunContext) -> tuple[str | None, str]:
+    """Validate optional shared bus_headcount_manual.csv without scanning Excel workbooks."""
+    raw_source_dir = str(context.source_dir or "").strip()
+    if not raw_source_dir or _has_invalid_path_chars(raw_source_dir):
+        return None, ""
+    from src.parsers.manual_headcount import bus_headcount_csv_path, read_bus_headcount_csv
+
+    csv_path_str = bus_headcount_csv_path(raw_source_dir, base_dir=context.project_root)
+    csv_path = Path(csv_path_str)
+    try:
+        if not csv_path.exists():
+            return None, csv_path_str
+        read_bus_headcount_csv(raw_source_dir, base_dir=context.project_root, retries=1)
+    except (OSError, ValueError) as exc:
+        return str(exc), csv_path_str
+    return None, csv_path_str
+
+
 def _preflight_checks(
     context: FiscalRunContext,
     sources: dict[str, tuple[str, ...]],
@@ -1187,6 +1242,9 @@ def _preflight_checks(
             candidates.append((category, ""))
     if any(issue.category == "form_uniform_master" for issue in issues):
         candidates.append(("form_uniform_master", context.uniform_policy_path or context.template_path))
+    for issue in issues:
+        if issue.category == "manual_inputs" and issue.code == "BUS_HEADCOUNT_CSV_INVALID":
+            candidates.append(("manual_inputs", issue.path))
     checks: list[SourceCheck] = []
     total_system_files = len(sources.get("it_simulation", ()))
     for category, path in candidates:
@@ -1206,7 +1264,8 @@ def _preflight_checks(
         )
         related = [
             issue for issue in issues
-            if issue.category == category and (not issue.path or issue.path == path or path in issue.path)
+            if issue.category == category
+            and (not issue.path or issue.path == path or (bool(path) and path in issue.path))
         ]
         issue = related[0] if related else None
         single_full_fy_system = (
@@ -1419,7 +1478,7 @@ def preflight_fiscal_run(
             "Chọn FORM sạch đúng cấu trúc 12 tháng (F4:Q4 = 4..3, R4 = 合計, không lỗi #REF!) và không còn nhân sự hoặc chi phí cũ.",
             code="FORM_TEMPLATE_INVALID_STRUCTURE" if is_structure_error else "FORM_TEMPLATE_NOT_CLEAN",
         ))
-    if context.exchange_rate <= 0 or not context.exchange_rate_source:
+    if not _is_valid_exchange_rate(context.exchange_rate) or not str(context.exchange_rate_source or "").strip():
         issues.append(SourceIssue(
             "exchange_rate", "", None,
             "Tỷ giá không hợp lệ hoặc chưa có nguồn truy vết.",
@@ -1431,6 +1490,14 @@ def preflight_fiscal_run(
             "manual_inputs", str(context.manual_input_store or ""), context.fiscal_year,
             manual_store_error,
             f"Dùng kho raw/FY{context.fiscal_year}/manual_inputs.db với từng dòng mang fiscal_year={context.fiscal_year}.",
+        ))
+    bus_csv_error, bus_csv_path = _validate_bus_headcount_csv(context)
+    if bus_csv_error:
+        issues.append(SourceIssue(
+            "manual_inputs", bus_csv_path, context.fiscal_year,
+            bus_csv_error,
+            "Kiểm tra tiêu đề, mã CC trùng hoặc giá trị số nguyên không âm trong bus_headcount_manual.csv (đóng Excel nếu tệp đang mở).",
+            code="BUS_HEADCOUNT_CSV_INVALID",
         ))
 
     notify("Đang kiểm tra FY và cấu trúc của từng nguồn chi phí...")

@@ -81,6 +81,61 @@ def _source_dir_path(source_dir: str | None) -> Path | None:
     return path if path.is_dir() else None
 
 
+def _dirs_share_headcount_root(source_dir: str | None, headcount_source_dir: str | None) -> bool:
+    """Return True when source_dir matches or contains headcount_source_dir."""
+    base_dir = _source_dir_path(source_dir)
+    hc_dir = _source_dir_path(headcount_source_dir)
+    if base_dir is None or hc_dir is None:
+        return False
+    try:
+        base_resolved = base_dir.resolve()
+        hc_resolved = hc_dir.resolve()
+    except (OSError, ValueError):
+        base_resolved = Path(os.path.abspath(str(base_dir)))
+        hc_resolved = Path(os.path.abspath(str(hc_dir)))
+    base_norm = Path(os.path.normcase(str(base_resolved)))
+    hc_norm = Path(os.path.normcase(str(hc_resolved)))
+    if base_norm == hc_norm:
+        return True
+    try:
+        hc_norm.relative_to(base_norm)
+        return True
+    except ValueError:
+        return False
+
+
+@lru_cache(maxsize=256)
+def _is_valid_headcount_time_plan_cached(path_text: str, size: int, mtime_ns: int, fiscal_year: int) -> bool:
+    del size, mtime_ns  # Keyed strictly on file stat metadata for invalidation.
+    try:
+        from src.parsers.headcount_time_plan import parse_headcount_time_plan
+
+        result = parse_headcount_time_plan(path_text, fiscal_year)
+    except Exception:
+        return False
+    return getattr(result, "status", "") == "valid"
+
+
+def _looks_like_headcount_time_plan(path: Path, fiscal_year: int | None = None) -> bool:
+    """Validate departmental headcount/time plan files before excluding them from cost inventory."""
+    if path.name.startswith("~$") or path.suffix.lower() not in {".xls", ".xlsx"}:
+        return False
+    if "人員・時間計画表" not in path.name:
+        return False
+    filename_years = {int(value) for value in re.findall(r"(?i)fy\s*(20\d{2})", path.name)}
+    if fiscal_year is not None and filename_years and int(fiscal_year) not in filename_years:
+        return False
+    check_fy = int(fiscal_year) if fiscal_year is not None else (
+        next(iter(filename_years)) if len(filename_years) == 1 else 2027
+    )
+    try:
+        candidate = path.resolve()
+        stat = candidate.stat()
+    except (OSError, ValueError):
+        return False
+    return _is_valid_headcount_time_plan_cached(str(candidate), stat.st_size, stat.st_mtime_ns, check_fy)
+
+
 def _clean_manifest_cell_str(value: object, default: str = "") -> str:
     """Normalize raw cell / manifest values; prevent openpyxl None -> 'None' coercion."""
     if value is None:
@@ -424,7 +479,12 @@ def _looks_like_form_workbook(path: Path) -> bool:
         workbook.close()
 
 
-def classify_source_candidate(path: str | Path) -> dict[str, str]:
+def classify_source_candidate(
+    path: str | Path,
+    *,
+    exclude_headcount_plans: bool = False,
+    fiscal_year: int | None = None,
+) -> dict[str, str]:
     """Classify one candidate without ever hiding unknown or ambiguous files."""
     candidate = Path(path)
     if _looks_like_form_workbook(candidate):
@@ -435,6 +495,17 @@ def classify_source_candidate(path: str | Path) -> dict[str, str]:
             "detection_method": "system_structure",
             "signature": str(inspect_source_signature(candidate)["signature"]),
             "reason": "Workbook có cấu trúc FORM đầu ra/mẫu, không phải file nguồn chi phí.",
+            "_matches": "",
+        }
+    if exclude_headcount_plans and _looks_like_headcount_time_plan(candidate, fiscal_year=fiscal_year):
+        return {
+            "category": "",
+            "status": "ignored",
+            "confidence": "high",
+            "detection_method": "system_structure",
+            "signature": str(inspect_source_signature(candidate)["signature"]),
+            "reason": "Tệp kế hoạch nhân sự/thời gian hợp lệ; được nạp từ nguồn nhân sự, không phải file nguồn chi phí.",
+            "_description": "Tệp kế hoạch nhân sự/thời gian — nạp qua nguồn nhân sự",
             "_matches": "",
         }
     inspected = inspect_source_signature(candidate)
@@ -499,11 +570,21 @@ def _detected_entry_sort_key(entry: dict[str, str]) -> tuple[int, int, str]:
     )
 
 
-def detect_source_files(source_dir: str | None) -> list[dict[str, str]]:
+def detect_source_files(
+    source_dir: str | None,
+    *,
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
+) -> list[dict[str, str]]:
     """Inventory and classify every candidate workbook in the selected folder."""
+    exclude_headcount_plans = _dirs_share_headcount_root(source_dir, headcount_source_dir)
     entries: list[dict[str, str]] = []
     for path in inventory_source_files(source_dir):
-        classification = classify_source_candidate(path)
+        classification = classify_source_candidate(
+            path,
+            exclude_headcount_plans=exclude_headcount_plans,
+            fiscal_year=fiscal_year,
+        )
         category = classification["category"]
         entries.append(
             {
@@ -514,7 +595,7 @@ def detect_source_files(source_dir: str | None) -> list[dict[str, str]]:
                 "description": (
                     DEFAULT_DESCRIPTIONS.get(category, "Cần xác nhận loại nguồn")
                     if classification["status"] != "ignored" else
-                    "File hệ thống/FORM — không dùng làm nguồn chi phí"
+                    classification.get("_description") or "File hệ thống/FORM — không dùng làm nguồn chi phí"
                 ),
                 "status": classification["status"],
                 "detection_method": classification["detection_method"],
@@ -546,6 +627,9 @@ def _read_saved_manifest(source_dir: str | None, include_csv: bool = True) -> li
 def merge_manifest_with_detected(
     source_dir: str | None,
     saved_entries: list[dict[str, str]] | None = None,
+    *,
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
 ) -> list[dict[str, str]]:
     """Merge user decisions with a complete current-folder inventory."""
     base_dir = _source_dir_path(source_dir)
@@ -553,7 +637,14 @@ def merge_manifest_with_detected(
         return []
 
     saved = saved_entries if saved_entries is not None else _read_saved_manifest(source_dir)
-    detected = detect_source_files(source_dir)
+    if headcount_source_dir is None and fiscal_year is None:
+        detected = detect_source_files(source_dir)
+    else:
+        detected = detect_source_files(
+            source_dir,
+            headcount_source_dir=headcount_source_dir,
+            fiscal_year=fiscal_year,
+        )
     detected_by_name = {entry["filename"].casefold(): entry for entry in detected}
 
     merged: list[dict[str, str]] = []
@@ -675,6 +766,11 @@ def merge_manifest_with_detected(
                         "enabled": "0",
                         "status": current.get("status", "needs_review"),
                         "detection_method": current.get("detection_method", "structure"),
+                        "description": (
+                            current.get("description", "")
+                            if current.get("status") == "ignored"
+                            else merged_row.get("description", "")
+                        ),
                         "reason": current.get("reason", "Cần xác nhận loại nguồn"),
                     }
                 )
@@ -824,21 +920,37 @@ def _manifest_inventory_fingerprint(base_dir: Path) -> tuple[tuple[str, int, int
 def _cached_manifest_snapshot(
     source_dir: str,
     inventory_fingerprint: tuple[tuple[str, int, int], ...],
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
 ) -> tuple[tuple[tuple[str, str], ...], ...]:
     del inventory_fingerprint  # It exists solely to invalidate stale snapshots.
-    entries = merge_manifest_with_detected(source_dir)
+    entries = merge_manifest_with_detected(
+        source_dir,
+        headcount_source_dir=headcount_source_dir,
+        fiscal_year=fiscal_year,
+    )
     return tuple(tuple(sorted((str(key), str(value)) for key, value in entry.items())) for entry in entries)
 
 
-def read_source_manifest(source_dir: str | None, include_missing: bool = False) -> list[dict[str, str]]:
+def read_source_manifest(
+    source_dir: str | None,
+    include_missing: bool = False,
+    *,
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
+) -> list[dict[str, str]]:
     """Read source file entries without rewriting the manifest on disk."""
     base_dir = _source_dir_path(source_dir)
     if base_dir is None:
         return []
 
+    normalized_hc_dir = str(base_dir.resolve()) if _dirs_share_headcount_root(source_dir, headcount_source_dir) else None
+    normalized_fy = int(fiscal_year) if fiscal_year is not None else None
     snapshot = _cached_manifest_snapshot(
         str(base_dir.resolve()),
         _manifest_inventory_fingerprint(base_dir),
+        normalized_hc_dir,
+        normalized_fy,
     )
     entries = [dict(items) for items in snapshot]
     if include_missing:
@@ -857,10 +969,25 @@ def resolve_manifest_file(source_dir: str | None, category: str) -> str | None:
     return None
 
 
-def resolve_manifest_files(source_dir: str | None, category: str) -> list[str]:
+def resolve_manifest_files(
+    source_dir: str | None,
+    category: str,
+    *,
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
+) -> list[str]:
     """Return existing enabled files for a category in configured order."""
     paths: list[str] = []
-    for entry in read_source_manifest(source_dir):
+    entries = (
+        read_source_manifest(source_dir)
+        if headcount_source_dir is None and fiscal_year is None
+        else read_source_manifest(
+            source_dir,
+            headcount_source_dir=headcount_source_dir,
+            fiscal_year=fiscal_year,
+        )
+    )
+    for entry in entries:
         if entry.get("category") != category:
             continue
         path = Path(str(entry.get("_path", "")))
@@ -869,14 +996,29 @@ def resolve_manifest_files(source_dir: str | None, category: str) -> list[str]:
     return paths
 
 
-def describe_manifest(source_dir: str | None) -> list[str]:
+def describe_manifest(
+    source_dir: str | None,
+    *,
+    headcount_source_dir: str | None = None,
+    fiscal_year: int | None = None,
+) -> list[str]:
     lines: list[str] = []
     status_labels = {
         "recognized": "ĐÃ NHẬN DIỆN",
         "needs_review": "CẦN XÁC NHẬN",
         "ignored": "ĐÃ BỎ QUA",
     }
-    for entry in read_source_manifest(source_dir, include_missing=True):
+    entries = (
+        read_source_manifest(source_dir, include_missing=True)
+        if headcount_source_dir is None and fiscal_year is None
+        else read_source_manifest(
+            source_dir,
+            include_missing=True,
+            headcount_source_dir=headcount_source_dir,
+            fiscal_year=fiscal_year,
+        )
+    )
+    for entry in entries:
         path = Path(str(entry.get("_path", "")))
         existence = "ĐỦ" if path.is_file() else "THIẾU"
         enabled = "BẬT" if str(entry.get("enabled", "1")).strip() != "0" else "TẮT"

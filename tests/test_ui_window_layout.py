@@ -1044,20 +1044,21 @@ def test_secondary_dialogs_prompts_variance_chart_and_mascot_clamp(monkeypatch, 
         full_app._refresh_localized_ui()
         assert full_app.browse_template_file_btn.cget("text") == t("btn_browse_file")
         assert full_app.browse_template_dir_btn.cget("text") == t("btn_browse_dir")
-        if hasattr(full_app, "_mascot_canvas"):
-            try:
-                root2.attributes("-alpha", 0.0)
-            except tk.TclError:
-                pass
-            root2.deiconify()
-            root2.update()
-            mc = full_app._mascot_canvas
-            full_app._mascot_drag["custom_pos"] = True
-            mc.place(x=950, y=620, relx=0, rely=0, anchor="nw")
-            root2.geometry("560x400+20+20")
-            root2.update()
-            assert mc.winfo_x() + mc.winfo_width() <= root2.winfo_width()
-            assert mc.winfo_y() + mc.winfo_height() <= root2.winfo_height()
+        assert not hasattr(full_app, "_mascot_canvas")
+        assert hasattr(full_app, "ai_chat_frame") and full_app.ai_chat_frame.winfo_exists()
+        assert full_app.browse_source_dir_btn.cget("text") == t("btn_browse_dir")
+        assert full_app.browse_headcount_source_dir_btn.cget("text") == t("btn_browse_dir")
+        assert full_app.user_guide_btn.cget("text") == t("user_guide_btn")
+        try:
+            root2.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+        root2.deiconify()
+        root2.geometry("1024x640+20+20")
+        root2.update()
+        _assert_visible_in_window(root2, full_app.start_btn, "main-start-btn-1024x640")
+        _assert_visible_in_window(root2, full_app.ai_chat_frame, "main-ai-chat-1024x640")
+        _assert_visible_in_window(root2, full_app.deep_scan_btn, "main-deep-scan-1024x640")
     finally:
         set_current_language(prev_lang)
         root2.destroy()

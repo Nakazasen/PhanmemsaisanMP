@@ -5,15 +5,20 @@ trung tâm chi phí, trong tệp ``raw/headcount_manual.csv`` với các cột m
 tâm, kỳ, nhân sự nhân viên, nhân sự công nhân và mô tả.
 """
 
+from collections.abc import Callable
 import csv
+import math
 import os
 import sys
 import sqlite3
+import tempfile
+import time
 import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.services.i18n import t
 from src.utils.excel_helpers import get_fy_months, normalize_cc_code
 from src.utils.fiscal_periods import fiscal_baseline_period
 
@@ -357,6 +362,21 @@ def validate_manual_bus_headcount_rows(
             row_number = int(row_number)
         except (TypeError, ValueError):
             row_number = index
+        overflow = [str(item).strip() for item in (row.get(None) or []) if str(item or "").strip()]
+        if overflow:
+            error_details.append(
+                _make_validation_error(
+                    row_number,
+                    row.get("cc_code"),
+                    "",
+                    "extra_columns",
+                    ", ".join(overflow),
+                    "NO_EXTRA_COLUMNS",
+                    f"Dòng {row_number}: có cột dư không khớp tiêu đề trong {BUS_DRIVER_FILENAME}",
+                )
+            )
+            errors += 1
+            continue
         raw_values = [str(row.get(col, "") or "").strip() for col in BUS_DRIVER_COLUMNS]
         if not any(raw_values):
             skipped += 1
@@ -482,6 +502,276 @@ def ensure_manual_bus_headcount_template(source_dir: str) -> str:
         writer = csv.writer(f)
         writer.writerow(BUS_DRIVER_COLUMNS)
     return path
+
+
+def bus_headcount_csv_path(source_dir: str | None = None, *, base_dir: str | None = None) -> str:
+    """Return the resolved path to the shared scalar bus headcount CSV."""
+    search_dir = resolve_manual_headcount_source_dir(source_dir, base_dir=base_dir)
+    return os.path.join(search_dir, BUS_DRIVER_FILENAME)
+
+
+def _parse_bus_count_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} ph\u1ea3i l\u00e0 s\u1ed1 nguy\u00ean l\u1edbn h\u01a1n ho\u1eb7c b\u1eb1ng 0")
+    if isinstance(value, int):
+        if value >= 0:
+            return value
+        raise ValueError(f"{label} ph\u1ea3i l\u00e0 s\u1ed1 nguy\u00ean l\u1edbn h\u01a1n ho\u1eb7c b\u1eb1ng 0")
+    if isinstance(value, float):
+        if math.isfinite(value) and value >= 0 and value.is_integer():
+            return int(value)
+        raise ValueError(f"{label} ph\u1ea3i l\u00e0 s\u1ed1 nguy\u00ean l\u1edbn h\u01a1n ho\u1eb7c b\u1eb1ng 0")
+    parsed = _parse_non_negative_int(value)
+    if parsed is None:
+        raise ValueError(f"{label} ph\u1ea3i l\u00e0 s\u1ed1 nguy\u00ean l\u1edbn h\u01a1n ho\u1eb7c b\u1eb1ng 0")
+    return parsed
+
+
+def _run_with_permission_retry(
+    operation: Callable[[], Any],
+    *,
+    csv_path: Path,
+    retries: int = 5,
+    retry_delay: float = 0.1,
+) -> Any:
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        try:
+            return operation()
+        except PermissionError as exc:
+            if attempt + 1 >= attempts:
+                raise PermissionError(t("bus_csv_locked_error", path=str(csv_path))) from exc
+            if retry_delay > 0:
+                time.sleep(retry_delay * (attempt + 1))
+    raise PermissionError(t("bus_csv_locked_error", path=str(csv_path)))
+
+
+def _read_raw_bus_csv(
+    csv_path: Path,
+    *,
+    retries: int = 3,
+    retry_delay: float = 0.1,
+) -> tuple[list[str], list[tuple[int, dict[str, Any]]]]:
+    def _load() -> tuple[list[str] | None, list[tuple[int, dict[str, Any]]]]:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            if reader.fieldnames is None:
+                return None, []
+            fieldnames = list(reader.fieldnames)
+            indexed_rows = [(row_number, dict(row)) for row_number, row in enumerate(reader, start=2)]
+            return fieldnames, indexed_rows
+
+    try:
+        fieldnames, indexed_rows = _run_with_permission_retry(
+            _load,
+            csv_path=csv_path,
+            retries=retries,
+            retry_delay=retry_delay,
+        )
+    except (UnicodeError, csv.Error) as exc:
+        raise ValueError(f"Kh\u00f4ng \u0111\u1ecdc \u0111\u01b0\u1ee3c t\u1ec7p xe bu\u00fdt '{csv_path.name}': {exc}") from exc
+
+    if fieldnames is None:
+        raise ValueError("Thi\u1ebfu d\u00f2ng ti\u00eau \u0111\u1ec1 c\u1ee7a t\u1ec7p nh\u00e2n s\u1ef1 xe \u0111\u01b0a \u0111\u00f3n")
+    duplicate_cols = _duplicate_non_empty_headers(fieldnames)
+    if duplicate_cols:
+        raise ValueError(f"Trùng cột tiêu đề trong {BUS_DRIVER_FILENAME}: {', '.join(duplicate_cols)}")
+    missing_cols = [col for col in BUS_DRIVER_COLUMNS if col not in fieldnames]
+    if missing_cols:
+        raise ValueError(f"Thi\u1ebfu c\u00e1c c\u1ed9t b\u1eaft bu\u1ed9c: {', '.join(missing_cols)}")
+    return fieldnames, indexed_rows
+
+
+def _duplicate_non_empty_headers(fieldnames: list[str]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for col in fieldnames:
+        cleaned = str(col or "").strip()
+        if not cleaned:
+            continue
+        if cleaned in seen and cleaned not in duplicates:
+            duplicates.append(cleaned)
+        seen.add(cleaned)
+    return duplicates
+
+
+def _is_blank_bus_csv_row(row: dict[str, Any]) -> bool:
+    for key, value in row.items():
+        if key is None:
+            if any(str(item or "").strip() for item in (value or [])):
+                return False
+        elif str(value or "").strip():
+            return False
+    return True
+
+
+def read_bus_headcount_csv(
+    source_dir: str | None = None,
+    *,
+    base_dir: str | None = None,
+    retries: int = 3,
+    retry_delay: float = 0.1,
+) -> dict[str, dict[str, Any]]:
+    """Read validated scalar bus passenger records without creating the CSV on disk."""
+    csv_path = Path(bus_headcount_csv_path(source_dir, base_dir=base_dir))
+    if not csv_path.exists():
+        return {}
+    if csv_path.is_dir():
+        raise ValueError(f"\u0110\u01b0\u1eddng d\u1eabn t\u1ec7p xe bu\u00fdt l\u00e0 th\u01b0 m\u1ee5c: {csv_path}")
+
+    _fieldnames, indexed_rows = _read_raw_bus_csv(csv_path, retries=retries, retry_delay=retry_delay)
+    records: dict[str, dict[str, Any]] = {}
+    for row_number, row in indexed_rows:
+        if _is_blank_bus_csv_row(row):
+            continue
+        overflow = [str(item).strip() for item in (row.get(None) or []) if str(item or "").strip()]
+        if overflow:
+            raise ValueError(
+                f"D\u00f2ng {row_number}: c\u00f3 c\u1ed9t d\u01b0 kh\u00f4ng kh\u1edbp ti\u00eau \u0111\u1ec1 trong {BUS_DRIVER_FILENAME}"
+            )
+        cc_code = normalize_cc_code(row.get("cc_code"))
+        if not cc_code:
+            raise ValueError(
+                f"D\u00f2ng {row_number}: m\u00e3 trung t\u00e2m chi ph\u00ed kh\u00f4ng h\u1ee3p l\u1ec7 trong {BUS_DRIVER_FILENAME}"
+            )
+        if cc_code in records:
+            raise ValueError(
+                f"D\u00f2ng {row_number}: m\u00e3 trung t\u00e2m chi ph\u00ed {cc_code} b\u1ecb tr\u00f9ng trong {BUS_DRIVER_FILENAME}"
+            )
+        expat_count = _parse_non_negative_int(row.get("bus_expat_count"))
+        if expat_count is None:
+            raise ValueError(
+                f"D\u00f2ng {row_number} ({cc_code}): s\u1ed1 ng\u01b0\u1eddi n\u01b0\u1edbc ngo\u00e0i \u0111i xe \u0111\u01b0a \u0111\u00f3n ph\u1ea3i l\u00e0 s\u1ed1 nguy\u00ean l\u1edbn h\u01a1n ho\u1eb7c b\u1eb1ng 0"
+            )
+        vietnamese_count = _parse_non_negative_int(row.get("bus_vietnamese_count"))
+        if vietnamese_count is None:
+            raise ValueError(
+                f"D\u00f2ng {row_number} ({cc_code}): s\u1ed1 ng\u01b0\u1eddi Vi\u1ec7t Nam \u0111i xe \u0111\u01b0a \u0111\u00f3n ph\u1ea3i l\u00e0 s\u1ed1 nguy\u00ean l\u1edbn h\u01a1n ho\u1eb7c b\u1eb1ng 0"
+            )
+        records[cc_code] = {
+            "cc_code": cc_code,
+            "bus_expat_count": float(expat_count),
+            "bus_vietnamese_count": float(vietnamese_count),
+            "description": str(row.get("description", "") or "").strip(),
+        }
+    return records
+
+
+def resolve_bus_headcount_record(
+    csv_row: dict[str, Any] | None,
+    db_row: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Select the effective bus driver record with shared CSV taking precedence over local DB."""
+    if csv_row is not None:
+        return dict(csv_row), "csv"
+    if db_row is not None:
+        return dict(db_row), "db"
+    return None, "none"
+
+
+def upsert_bus_headcount_csv(
+    source_dir: str | None,
+    cc_code: Any,
+    bus_expat_count: Any,
+    bus_vietnamese_count: Any,
+    description: str = "",
+    *,
+    base_dir: str | None = None,
+    retries: int = 5,
+    retry_delay: float = 0.1,
+) -> str:
+    """Atomically upsert one CC row in bus_headcount_manual.csv preserving BOM, header, and peers."""
+    cc_key = normalize_cc_code(cc_code)
+    if not cc_key:
+        raise ValueError("Ph\u1ea3i cung c\u1ea5p m\u00e3 trung t\u00e2m chi ph\u00ed h\u1ee3p l\u1ec7")
+    expat_int = _parse_bus_count_int(bus_expat_count, "S\u1ed1 ng\u01b0\u1eddi n\u01b0\u1edbc ngo\u00e0i \u0111i xe \u0111\u01b0a \u0111\u00f3n")
+    vietnamese_int = _parse_bus_count_int(bus_vietnamese_count, "S\u1ed1 ng\u01b0\u1eddi Vi\u1ec7t Nam \u0111i xe \u0111\u01b0a \u0111\u00f3n")
+    desc_text = str(description or "").strip()
+
+    search_dir = resolve_manual_headcount_source_dir(source_dir, base_dir=base_dir)
+    os.makedirs(search_dir, exist_ok=True)
+    csv_path = Path(search_dir) / BUS_DRIVER_FILENAME
+    if csv_path.is_dir():
+        raise ValueError(f"\u0110\u01b0\u1eddng d\u1eabn t\u1ec7p xe bu\u00fdt l\u00e0 th\u01b0 m\u1ee5c: {csv_path}")
+
+    if csv_path.exists():
+        fieldnames, indexed_rows = _read_raw_bus_csv(csv_path, retries=retries, retry_delay=retry_delay)
+    else:
+        fieldnames, indexed_rows = list(BUS_DRIVER_COLUMNS), []
+
+    updated_rows: list[dict[str, str]] = []
+    seen_ccs: set[str] = set()
+    matched = False
+    for row_number, row in indexed_rows:
+        if _is_blank_bus_csv_row(row):
+            continue
+        overflow = [str(item).strip() for item in (row.get(None) or []) if str(item or "").strip()]
+        if overflow:
+            raise ValueError(
+                f"D\u00f2ng {row_number}: c\u00f3 c\u1ed9t d\u01b0 kh\u00f4ng kh\u1edbp ti\u00eau \u0111\u1ec1 trong {BUS_DRIVER_FILENAME}"
+            )
+        clean_row = {col: "" if row.get(col) is None else str(row.get(col)) for col in fieldnames}
+        row_cc = normalize_cc_code(clean_row.get("cc_code"))
+        if not row_cc:
+            raise ValueError(
+                f"Dòng {row_number}: mã trung tâm chi phí không hợp lệ trong {BUS_DRIVER_FILENAME}"
+            )
+        if row_cc in seen_ccs:
+            raise ValueError(
+                f"Dòng {row_number}: mã trung tâm chi phí {row_cc} bị trùng trong {BUS_DRIVER_FILENAME}"
+            )
+        seen_ccs.add(row_cc)
+        if row_cc == cc_key:
+            clean_row["cc_code"] = cc_key
+            clean_row["bus_expat_count"] = str(expat_int)
+            clean_row["bus_vietnamese_count"] = str(vietnamese_int)
+            clean_row["description"] = desc_text
+            matched = True
+        updated_rows.append(clean_row)
+
+    if not matched:
+        new_row = {col: "" for col in fieldnames}
+        new_row.update(
+            {
+                "cc_code": cc_key,
+                "bus_expat_count": str(expat_int),
+                "bus_vietnamese_count": str(vietnamese_int),
+                "description": desc_text,
+            }
+        )
+        updated_rows.append(new_row)
+
+    fd, temporary_path = _run_with_permission_retry(
+        lambda: tempfile.mkstemp(
+            prefix=f".{BUS_DRIVER_FILENAME}.",
+            suffix=".tmp",
+            dir=search_dir,
+        ),
+        csv_path=csv_path,
+        retries=retries,
+        retry_delay=retry_delay,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(updated_rows)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _run_with_permission_retry(
+            lambda: os.replace(temporary_path, csv_path),
+            csv_path=csv_path,
+            retries=retries,
+            retry_delay=retry_delay,
+        )
+    except Exception:
+        try:
+            if os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
+    return str(csv_path)
 
 
 def quarantine_manual_headcount_rows(
@@ -677,6 +967,30 @@ def parse_manual_headcount(
                 "bus_errors": 1,
                 "bus_template_path": bus_template_path,
             }
+        duplicate_bus_cols = _duplicate_non_empty_headers(list(bus_reader.fieldnames))
+        if duplicate_bus_cols:
+            message = f"Trùng cột tiêu đề trong {BUS_DRIVER_FILENAME}: {', '.join(duplicate_bus_cols)}"
+            return {
+                "inserted": 0,
+                "skipped": 0,
+                "errors": 1,
+                "template_path": template_path,
+                "error_message": message,
+                "error_details": [
+                    _make_validation_error(
+                        None,
+                        "",
+                        "",
+                        "header",
+                        ", ".join(duplicate_bus_cols),
+                        "UNIQUE_COLUMNS",
+                        message,
+                    )
+                ],
+                "bus_inserted": 0,
+                "bus_errors": 1,
+                "bus_template_path": bus_template_path,
+            }
         missing_bus_cols = [c for c in BUS_DRIVER_COLUMNS if c not in bus_reader.fieldnames]
         if missing_bus_cols:
             message = f"Thiếu các cột bắt buộc: {', '.join(missing_bus_cols)}"
@@ -783,15 +1097,16 @@ def parse_manual_headcount(
         cursor.execute(
             """
             INSERT INTO fact_bus_headcount_drivers
-            (cc_code, bus_expat_count, bus_vietnamese_count, source, description)
-            VALUES (?, ?, ?, 'manual', ?)
+            (cc_code, fiscal_year, bus_expat_count, bus_vietnamese_count, source, description)
+            VALUES (?, ?, ?, ?, 'manual', ?)
             ON CONFLICT(cc_code) DO UPDATE SET
+                fiscal_year = excluded.fiscal_year,
                 bus_expat_count = excluded.bus_expat_count,
                 bus_vietnamese_count = excluded.bus_vietnamese_count,
                 source = excluded.source,
                 description = excluded.description
             """,
-            (row["cc_code"], row["bus_expat_count"], row["bus_vietnamese_count"], row["description"]),
+            (row["cc_code"], fiscal_year, row["bus_expat_count"], row["bus_vietnamese_count"], row["description"]),
         )
         bus_inserted += 1
 

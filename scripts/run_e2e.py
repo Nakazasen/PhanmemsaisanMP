@@ -551,11 +551,11 @@ def _try_resolve_primary_reference_path(
         return None
 
 
-def _parse_manual_headcount(conn, source_dir: str):
+def _parse_manual_headcount(conn, source_dir: str, *, base_dir=BASE_DIR):
     """Call the parser with packaged raw-directory support when available."""
     signature = inspect.signature(parse_manual_headcount)
     if "base_dir" in signature.parameters:
-        return parse_manual_headcount(conn, source_dir=source_dir, base_dir=BASE_DIR)
+        return parse_manual_headcount(conn, source_dir=source_dir, base_dir=base_dir)
     return parse_manual_headcount(conn, source_dir=source_dir)
 
 
@@ -1119,7 +1119,11 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             )
 
         # 3. Parsers: never rediscover or execute a category excluded by preflight.
-        manifest_lines = describe_manifest(source_dir)
+        manifest_lines = describe_manifest(
+            source_dir,
+            headcount_source_dir=staffing_dir,
+            fiscal_year=fiscal_year,
+        )
         if manifest_lines:
             log_callback("Thứ tự tệp nguồn đã cấu hình:")
             for line in manifest_lines:
@@ -1196,12 +1200,13 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             )
         else:
             birthday_result = skipped_result("birthday_workbook")
-        manual_hc_result = _parse_manual_headcount(conn, source_dir)
+        manual_hc_result = _parse_manual_headcount(conn, source_dir, base_dir=effective_base_dir)
         # Copy editable annual entries only after parsers have refreshed their
-        # own manual tables.  In particular, the legacy CSV parser clears bus
-        # drivers; copying earlier silently discarded values entered in the UI.
+        # own manual tables. Shared bus_headcount_manual.csv rows already loaded
+        # above are preserved per CC so stale local DB entries cannot shadow them,
+        # while local-only bus rows still fill in when absent from the shared CSV.
         copied_manual = copy_annual_manual_inputs(
-            conn, fiscal_year, run_context.manual_input_store
+            conn, fiscal_year, run_context.manual_input_store, preserve_existing_bus_rows=True
         ) if run_context is not None and run_context.workspace_dir else {}
         copied_total = sum(copied_manual.values())
         if copied_total:
@@ -1215,12 +1220,15 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
         parser_results["manual_headcount"] = manual_hc_result
         log_callback(
             "Nhân sự nhập tay: thêm={inserted}, bỏ qua={skipped}, lỗi={errors}, "
-            "chỉ bổ sung Nam/Nữ={supplemental_only}, tệp={path}".format(
+            "chỉ bổ sung Nam/Nữ={supplemental_only}, xe buýt={bus_inserted}, "
+            "tệp={path}, tệp xe buýt={bus_path}".format(
                 inserted=manual_hc_result.get("inserted", 0),
                 skipped=manual_hc_result.get("skipped", 0),
                 errors=manual_hc_result.get("errors", 0),
                 supplemental_only=manual_hc_result.get("supplemental_only", 0),
+                bus_inserted=manual_hc_result.get("bus_inserted", 0),
                 path=manual_hc_result.get("template_path", ""),
+                bus_path=manual_hc_result.get("bus_template_path", ""),
             )
         )
         manual_special_result = parse_manual_special_costs(conn, source_dir=source_dir)

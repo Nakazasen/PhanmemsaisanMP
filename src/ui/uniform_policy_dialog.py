@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import os
 from pathlib import Path
+import queue
+import threading
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 from typing import Callable
+import zipfile
+
+from openpyxl.utils.exceptions import InvalidFileException
 
 from src.engine.uniform_cup_rules import SOURCE_BACKED_UNIFORM_ITEM_SPECS
 from src.services.uniform_policy_store import (
@@ -263,6 +269,9 @@ def build_uniform_policy_editor(
     on_deleted: Callable[[str], None] | None = None,
     shared_policy_path: str | os.PathLike[str] | None = None,
     on_published_lan: Callable[[str], None] | None = None,
+    get_pinned_policy_path: Callable[[], str | None] | None = None,
+    on_use_lan_default: Callable[[str], None] | None = None,
+    on_lan_reloaded: Callable[[str], None] | None = None,
 ) -> tk.Toplevel:
     """Create and populate the per-FY uniform/cup entitlement window (locked read-only until unlocked)."""
     year = int(fiscal_year)
@@ -272,13 +281,35 @@ def build_uniform_policy_editor(
         if shared_policy_path is not None
         else (shared_uniform_policy_path(year, runtime_root=project_root) or "")
     )
-    active_source = str(current_policy_path).strip() if current_policy_path else ""
-    if not active_source and lan_target:
+    pinned_source = str(current_policy_path).strip() if current_policy_path else ""
+    active_source = pinned_source
+
+    def _same_policy_path(left: str, right: str) -> bool:
+        if not left or not right:
+            return False
+        return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+    def _format_file_mtime(path: str) -> str:
+        if not path:
+            return ""
         try:
-            if os.path.isfile(lan_target):
-                active_source = lan_target
+            if not os.path.isfile(path):
+                return ""
+            return datetime.fromtimestamp(os.stat(path).st_mtime).strftime("%Y-%m-%d %H:%M")
         except OSError:
-            pass
+            return ""
+
+    def _current_pinned_path() -> str:
+        if get_pinned_policy_path is not None:
+            try:
+                return str(get_pinned_policy_path() or "").strip()
+            except Exception:
+                return ""
+        return pinned_source
+
+    lan_mtime_text = _format_file_mtime(lan_target)
+    if not active_source and lan_target and lan_mtime_text:
+        active_source = lan_target
     if not active_source and os.path.isfile(canonical_path):
         active_source = canonical_path
 
@@ -330,8 +361,18 @@ def build_uniform_policy_editor(
 
     def _format_path_text() -> str:
         source_display = active_source if active_source else "(chưa có tệp)"
-        lan_display = f"\nLAN dùng chung FY{year}: {lan_target}" if lan_target else ""
-        return f"Nguồn đang nạp FY{year}: {source_display}{lan_display}"
+        pinned = _current_pinned_path()
+        if pinned and (not lan_target or not _same_policy_path(pinned, lan_target)):
+            badge = " [Đang ghim bản cục bộ]"
+        elif lan_target and active_source and _same_policy_path(active_source, lan_target):
+            badge = f" [Tự động theo LAN · {lan_mtime_text}]" if lan_mtime_text else " [Tự động theo LAN]"
+        elif active_source:
+            badge = " [Tự động cục bộ]"
+        else:
+            badge = ""
+        lan_suffix = f" (cập nhật {lan_mtime_text})" if lan_mtime_text else ""
+        lan_display = f"\nLAN dùng chung FY{year}: {lan_target}{lan_suffix}" if lan_target else ""
+        return f"Nguồn đang nạp FY{year}: {source_display}{badge}{lan_display}"
 
     path_var = tk.StringVar(master=editor, value=_format_path_text())
     path_lbl = ttk.Label(header_bar, textvariable=path_var, font=("Segoe UI", 9, "bold"), justify="left", wraplength=820)
@@ -706,6 +747,8 @@ def build_uniform_policy_editor(
 
     def _on_tree_click(event: tk.Event) -> None:
         nonlocal dirty
+        if reloading_lan:
+            return
         region = tree.identify("region", event.x, event.y)
         if region != "cell":
             return
@@ -731,6 +774,8 @@ def build_uniform_policy_editor(
 
     def _guarded(action: Callable[[], None]) -> Callable[[], None]:
         def wrapped() -> None:
+            if reloading_lan:
+                return
             if _ensure_unlocked():
                 action()
         return wrapped
@@ -750,6 +795,143 @@ def build_uniform_policy_editor(
         ("Bỏ tick cả cột...", clear_entire_column),
     ):
         ttk.Button(toolbar_row2, text=text, command=_guarded(command)).pack(side="left", padx=(0, 6))
+
+    reloading_lan = False
+    reload_lan_btn: ttk.Button
+
+    def _finish_reload_from_lan(
+        loaded_table: UniformPolicyTable | None,
+        mtime_text: str,
+        error: Exception | None,
+    ) -> None:
+        nonlocal reloading_lan, table, existing_table, active_source, lan_mtime_text
+        nonlocal new_unconfigured, outside_form, modified_ccs, dirty, pinned_source
+        reloading_lan = False
+        try:
+            if not editor.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        reload_lan_btn.configure(state="normal", text="Tải lại từ LAN")
+        if error is not None or loaded_table is None:
+            messagebox.showerror(
+                "Không tải được từ LAN",
+                f"Không thể đọc bảng quy định đồng phục từ LAN:\n{lan_target}\n\nChi tiết: {error}",
+                parent=editor,
+            )
+            return
+
+        if form_rows:
+            merged, added_ccs, removed_ccs = sync_policy_with_form(loaded_table, form_rows)
+            table = merged
+            new_unconfigured = set(added_ccs)
+            outside_form = set(removed_ccs)
+        else:
+            table = loaded_table
+            new_unconfigured = set()
+            outside_form = set()
+        existing_table = loaded_table
+        active_source = lan_target
+        lan_mtime_text = mtime_text
+        modified_ccs.clear()
+        dirty = False
+        path_var.set(_format_path_text())
+        refresh_path_wrap()
+        _refresh_tree()
+
+        pinned = _current_pinned_path()
+        if pinned and not _same_policy_path(pinned, lan_target):
+            updated_note = f" (cập nhật {mtime_text})" if mtime_text else ""
+            unpin = messagebox.askyesno(
+                "Bỏ ghim bản cục bộ?",
+                f"Đã tải bản mới nhất FY{year} từ LAN ({len(loaded_table.rows)} phòng{updated_note}).\n\n"
+                f"Dự án hiện vẫn đang ghim tệp:\n{pinned}\n\n"
+                "Bạn có muốn bỏ ghim bản cục bộ để lần chạy tính toán dùng đúng bản dùng chung trên LAN luôn không?",
+                parent=editor,
+            )
+            if unpin:
+                try:
+                    if on_use_lan_default is not None:
+                        on_use_lan_default(lan_target)
+                    pinned_source = ""
+                except Exception as exc:
+                    messagebox.showerror(
+                        "Không thể bỏ ghim bản cục bộ",
+                        f"Không lưu được cấu hình dùng bản LAN mặc định:\n{exc}",
+                        parent=editor,
+                    )
+                path_var.set(_format_path_text())
+                refresh_path_wrap()
+            return
+
+        if on_lan_reloaded is not None:
+            on_lan_reloaded(lan_target)
+        updated_note = f", cập nhật {mtime_text}" if mtime_text else ""
+        messagebox.showinfo(
+            "Đã tải lại từ LAN",
+            f"Đã tải bản mới nhất FY{year} từ LAN ({len(loaded_table.rows)} phòng{updated_note}).",
+            parent=editor,
+        )
+
+    def reload_from_lan() -> None:
+        nonlocal reloading_lan
+        if not lan_target or reloading_lan:
+            return
+        if dirty:
+            discard = messagebox.askyesno(
+                "Thay đổi chưa lưu",
+                "Bảng hiện tại có thay đổi chưa lưu.\n"
+                "Tải lại bản mới nhất từ LAN sẽ bỏ các thay đổi chưa lưu đó.\n\n"
+                "Bạn có chắc muốn tiếp tục không?",
+                parent=editor,
+            )
+            if not discard:
+                return
+        reloading_lan = True
+        reload_lan_btn.configure(state="disabled", text="Đang tải LAN...")
+        result_queue: queue.Queue[tuple[UniformPolicyTable | None, str, Exception | None]] = queue.Queue(maxsize=1)
+
+        def worker() -> None:
+            loaded: UniformPolicyTable | None = None
+            mtime_text = ""
+            err: Exception | None = None
+            try:
+                if not os.path.isfile(lan_target):
+                    raise FileNotFoundError(f"Chưa tìm thấy tệp đồng phục dùng chung trên LAN: {lan_target}")
+                loaded = load_uniform_policy_table(lan_target)
+                mtime_text = _format_file_mtime(lan_target)
+            except (OSError, PermissionError, ValueError, zipfile.BadZipFile, InvalidFileException, KeyError) as exc:
+                err = exc
+            except Exception as exc:
+                err = exc
+            finally:
+                result_queue.put((loaded, mtime_text, err))
+
+        def _poll_reload() -> None:
+            try:
+                if not editor.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            try:
+                loaded, mtime_text, err = result_queue.get_nowait()
+            except queue.Empty:
+                try:
+                    editor.after(20, _poll_reload)
+                except tk.TclError:
+                    pass
+                return
+            _finish_reload_from_lan(loaded, mtime_text, err)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        editor._reload_lan_thread = thread  # type: ignore[attr-defined]
+        thread.start()
+        editor.after(20, _poll_reload)
+
+    reload_lan_btn = ttk.Button(toolbar_row2, text="Tải lại từ LAN", command=reload_from_lan)
+    if not lan_target:
+        reload_lan_btn.configure(state="disabled")
+    reload_lan_btn.pack(side="right")
 
     restore_grab: Callable[[], None] = lambda: None
 
@@ -790,8 +972,8 @@ def build_uniform_policy_editor(
             messagebox.showerror("Không mở được tệp", str(exc), parent=editor)
 
     def delete_year_policy() -> None:
-        nonlocal active_source, existing_table, dirty, modified_ccs
-        if not _ensure_unlocked():
+        nonlocal active_source, pinned_source, existing_table, dirty, modified_ccs
+        if reloading_lan or not _ensure_unlocked():
             return
         if not os.path.isfile(canonical_path):
             messagebox.showinfo("Chưa có tệp", f"Chưa có tệp cấu hình cục bộ cho FY{year}.", parent=editor)
@@ -812,12 +994,15 @@ def build_uniform_policy_editor(
             return
         if active_norm and active_norm == canonical_norm:
             active_source = ""
-        path_var.set(_format_path_text())
+        if pinned_source and os.path.normcase(os.path.realpath(pinned_source)) == canonical_norm:
+            pinned_source = ""
         existing_table = None
         modified_ccs.clear()
         dirty = False
         if on_deleted is not None:
             on_deleted(canonical_path)
+        path_var.set(_format_path_text())
+        refresh_path_wrap()
         if form_rows:
             sync_from_form()
             dirty = False
@@ -863,7 +1048,7 @@ def build_uniform_policy_editor(
 
     def save_local_and_close() -> None:
         nonlocal dirty
-        if not _ensure_unlocked():
+        if reloading_lan or not _ensure_unlocked():
             return
         payload = _prepare_payload_for_save(canonical_path)
         if payload is None:
@@ -886,6 +1071,8 @@ def build_uniform_policy_editor(
 
     def publish_to_lan_and_close() -> None:
         nonlocal dirty
+        if reloading_lan:
+            return
         if not lan_target:
             messagebox.showwarning("Chưa cấu hình LAN", "Chưa xác định được thư mục shared_policy trên LAN.", parent=editor)
             return

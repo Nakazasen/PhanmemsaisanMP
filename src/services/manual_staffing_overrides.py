@@ -8,6 +8,7 @@ from pathlib import Path
 import json
 from hashlib import sha256
 
+from src.utils.excel_helpers import normalize_cc_code
 from src.utils.fiscal_periods import fiscal_baseline_period, fiscal_periods
 
 TIME_FIELDS = (
@@ -108,6 +109,7 @@ def _copy_manual_rows(
     fiscal_year: int,
     *,
     allow_legacy_unscoped_rows: bool,
+    preserve_existing_bus_rows: bool = False,
 ) -> dict[str, int]:
     """Copy rows for one FY only, adding the explicit FY stamp in the run DB.
 
@@ -142,6 +144,29 @@ def _copy_manual_rows(
             where += " AND period IN (" + ",".join("?" for _ in periods) + ")"
             params.extend(periods)
         rows = source.execute(f"SELECT * FROM {table} WHERE {where}", params).fetchall()
+        if table == "fact_bus_headcount_drivers" and preserve_existing_bus_rows and rows:
+            # Shared bus_headcount_manual.csv loaded earlier for the same FY takes
+            # precedence per CC so a stale local DB row never shadows shared edits,
+            # while leftover prior-FY rows in target_conn cannot block the active FY.
+            if "fiscal_year" in target_columns:
+                existing_rows = target_conn.execute(
+                    "SELECT cc_code FROM fact_bus_headcount_drivers WHERE source='manual' AND fiscal_year=?",
+                    (int(fiscal_year),),
+                ).fetchall()
+            else:
+                existing_rows = target_conn.execute(
+                    "SELECT cc_code FROM fact_bus_headcount_drivers WHERE source='manual'"
+                ).fetchall()
+            existing_bus_ccs = {
+                normalize_cc_code(existing[0]) or str(existing[0]).strip()
+                for existing in existing_rows
+                if existing[0] is not None
+            }
+            rows = [
+                row
+                for row in rows
+                if (normalize_cc_code(row["cc_code"]) or str(row["cc_code"]).strip()) not in existing_bus_ccs
+            ]
         if not rows:
             continue
         placeholders = ",".join("?" for _ in insert_columns)
@@ -161,6 +186,8 @@ def copy_annual_manual_inputs(
     target_conn: sqlite3.Connection,
     fiscal_year: int,
     manual_input_store: str | Path | None,
+    *,
+    preserve_existing_bus_rows: bool = True,
 ) -> dict[str, int]:
     """Copy only the selected FY's user-entered inputs into an isolated run DB.
 
@@ -178,7 +205,11 @@ def copy_annual_manual_inputs(
     source.row_factory = sqlite3.Row
     try:
         result = _copy_manual_rows(
-            target_conn, source, int(fiscal_year), allow_legacy_unscoped_rows=False
+            target_conn,
+            source,
+            int(fiscal_year),
+            allow_legacy_unscoped_rows=False,
+            preserve_existing_bus_rows=preserve_existing_bus_rows,
         )
         result["fact_monthly_headcount"] = _copy_manual_gender_rows(
             target_conn, source, int(fiscal_year)

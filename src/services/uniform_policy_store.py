@@ -70,10 +70,27 @@ def default_shared_policy_root(runtime_root: str | os.PathLike[str] | None = Non
         override = os.environ.get(SHARED_POLICY_ENV_VAR, "").strip()
         return override or None
     try:
-        from src.services.update_delivery import load_update_config
+        from src.services.update_delivery import load_update_config, user_update_config_path
 
-        root = Path(runtime_root).resolve() if runtime_root else Path(__file__).resolve().parents[2]
-        config = load_update_config(root)
+        candidates: list[Path] = []
+        if runtime_root is not None:
+            candidates.append(Path(runtime_root).resolve())
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            if exe_dir not in candidates:
+                candidates.append(exe_dir)
+        for fallback_root in _default_runtime_roots():
+            resolved = fallback_root.resolve()
+            if resolved not in candidates:
+                candidates.append(resolved)
+        repo_root = Path(__file__).resolve().parents[2]
+        if repo_root not in candidates:
+            candidates.append(repo_root)
+        selected_root = next(
+            (candidate for candidate in candidates if user_update_config_path(candidate).is_file()),
+            candidates[0],
+        )
+        config = load_update_config(selected_root)
         for source in config.get("sources", ()):
             if source.get("type") == "folder" and source.get("enabled") is True:
                 location = str(source.get("location", "") or "").strip()
@@ -199,74 +216,76 @@ def _validate_policy_headers(raw_headers: list[tuple[int, str]]) -> tuple[dict[s
 def load_uniform_policy_table(path: str | os.PathLike[str]) -> UniformPolicyTable:
     """Load sheet ``原価センタ`` from a uniform policy workbook while preserving extra columns."""
     abs_path = os.path.abspath(path)
-    workbook = openpyxl.load_workbook(abs_path, read_only=True, data_only=True)
-    try:
-        if UNIFORM_POLICY_SHEET not in workbook.sheetnames:
-            raise ValueError(f"Thiếu sheet {UNIFORM_POLICY_SHEET} trong {abs_path}")
-        worksheet = workbook[UNIFORM_POLICY_SHEET]
-        iterator = worksheet.iter_rows(min_row=1, values_only=True)
-        header_values = next(iterator, ())
-        raw_headers = [
-            (index, str(value or "").strip())
-            for index, value in enumerate(header_values)
-            if str(value or "").strip()
-        ]
-        headers, extra_columns = _validate_policy_headers(raw_headers)
-        cc_idx = headers[normalize_uniform_text("原価センタ")]
-        name_idx = headers.get(normalize_uniform_text("テキスト"))
-        seq_idx = headers.get(normalize_uniform_text("No."))
-        saisan_idx = headers.get(normalize_uniform_text("採算区分"))
-        cost_type_idx = headers.get(normalize_uniform_text("原価区分"))
+    # Open the file explicitly so corrupt XML inside a ZIP never leaks a Windows lock handle.
+    with open(abs_path, "rb") as stream:
+        workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+        try:
+            if UNIFORM_POLICY_SHEET not in workbook.sheetnames:
+                raise ValueError(f"Thiếu sheet {UNIFORM_POLICY_SHEET} trong {abs_path}")
+            worksheet = workbook[UNIFORM_POLICY_SHEET]
+            iterator = worksheet.iter_rows(min_row=1, values_only=True)
+            header_values = next(iterator, ())
+            raw_headers = [
+                (index, str(value or "").strip())
+                for index, value in enumerate(header_values)
+                if str(value or "").strip()
+            ]
+            headers, extra_columns = _validate_policy_headers(raw_headers)
+            cc_idx = headers[normalize_uniform_text("原価センタ")]
+            name_idx = headers.get(normalize_uniform_text("テキスト"))
+            seq_idx = headers.get(normalize_uniform_text("No."))
+            saisan_idx = headers.get(normalize_uniform_text("採算区分"))
+            cost_type_idx = headers.get(normalize_uniform_text("原価区分"))
 
-        def cell_at(values: tuple[object, ...], index: int | None) -> object:
-            if index is None or index >= len(values):
-                return None
-            return values[index]
+            def cell_at(values: tuple[object, ...], index: int | None) -> object:
+                if index is None or index >= len(values):
+                    return None
+                return values[index]
 
-        rows: list[UniformPolicyRow] = []
-        seen: set[str] = set()
-        for row_number, values in enumerate(iterator, start=2):
-            code = normalize_cc_code(cell_at(values, cc_idx))
-            if not code:
-                continue
-            if code in seen:
-                raise ValueError(f"Mã phòng bị trùng trong sheet {UNIFORM_POLICY_SHEET}: {code}")
-            seen.add(code)
-            marks: dict[str, bool] = {}
-            for spec in SOURCE_BACKED_UNIFORM_ITEM_SPECS:
-                col_idx = headers[normalize_uniform_text(spec.header)]
-                raw_mark = str(cell_at(values, col_idx) or "").strip()
-                if raw_mark not in ("", "〇"):
-                    coord = f"{get_column_letter(col_idx + 1)}{row_number}"
-                    raise ValueError(
-                        f"Dấu chọn không hợp lệ tại {UNIFORM_POLICY_SHEET}!{coord}: {raw_mark!r}"
+            rows: list[UniformPolicyRow] = []
+            seen: set[str] = set()
+            for row_number, values in enumerate(iterator, start=2):
+                code = normalize_cc_code(cell_at(values, cc_idx))
+                if not code:
+                    continue
+                if code in seen:
+                    raise ValueError(f"Mã phòng bị trùng trong sheet {UNIFORM_POLICY_SHEET}: {code}")
+                seen.add(code)
+                marks: dict[str, bool] = {}
+                for spec in SOURCE_BACKED_UNIFORM_ITEM_SPECS:
+                    col_idx = headers[normalize_uniform_text(spec.header)]
+                    raw_mark = str(cell_at(values, col_idx) or "").strip()
+                    if raw_mark not in ("", "〇"):
+                        coord = f"{get_column_letter(col_idx + 1)}{row_number}"
+                        raise ValueError(
+                            f"Dấu chọn không hợp lệ tại {UNIFORM_POLICY_SHEET}!{coord}: {raw_mark!r}"
+                        )
+                    marks[spec.key] = raw_mark == "〇"
+                # Support legacy sheets where columns B/C lacked explicit header labels.
+                raw_name = cell_at(values, name_idx if name_idx is not None else (1 if cc_idx == 0 else None))
+                raw_seq = cell_at(values, seq_idx if seq_idx is not None else (2 if cc_idx == 0 else None))
+                extra_values = {
+                    header_name: str(cell_at(values, col_idx) or "").strip()
+                    for col_idx, header_name in extra_columns
+                }
+                rows.append(
+                    UniformPolicyRow(
+                        cc_code=code,
+                        name_jp=str(raw_name or "").strip(),
+                        seq_no=_format_seq_no(raw_seq),
+                        saisan_type=str(cell_at(values, saisan_idx) or "").strip(),
+                        cost_type=str(cell_at(values, cost_type_idx) or "").strip(),
+                        marks=marks,
+                        extra_values=extra_values,
                     )
-                marks[spec.key] = raw_mark == "〇"
-            # Support legacy sheets where columns B/C lacked explicit header labels.
-            raw_name = cell_at(values, name_idx if name_idx is not None else (1 if cc_idx == 0 else None))
-            raw_seq = cell_at(values, seq_idx if seq_idx is not None else (2 if cc_idx == 0 else None))
-            extra_values = {
-                header_name: str(cell_at(values, col_idx) or "").strip()
-                for col_idx, header_name in extra_columns
-            }
-            rows.append(
-                UniformPolicyRow(
-                    cc_code=code,
-                    name_jp=str(raw_name or "").strip(),
-                    seq_no=_format_seq_no(raw_seq),
-                    saisan_type=str(cell_at(values, saisan_idx) or "").strip(),
-                    cost_type=str(cell_at(values, cost_type_idx) or "").strip(),
-                    marks=marks,
-                    extra_values=extra_values,
                 )
+            return UniformPolicyTable(
+                rows=rows,
+                extra_columns=[header_name for _, header_name in extra_columns],
+                source_path=abs_path,
             )
-        return UniformPolicyTable(
-            rows=rows,
-            extra_columns=[header_name for _, header_name in extra_columns],
-            source_path=abs_path,
-        )
-    finally:
-        workbook.close()
+        finally:
+            workbook.close()
 
 
 def _is_valid_policy_file(path: Path) -> bool:
@@ -274,18 +293,19 @@ def _is_valid_policy_file(path: Path) -> bool:
         return False
     workbook = None
     try:
-        workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        if UNIFORM_POLICY_SHEET not in workbook.sheetnames:
-            return False
-        worksheet = workbook[UNIFORM_POLICY_SHEET]
-        header_values = next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
-        raw_headers = [
-            (index, str(value or "").strip())
-            for index, value in enumerate(header_values)
-            if str(value or "").strip()
-        ]
-        _validate_policy_headers(raw_headers)
-        return True
+        with open(path, "rb") as stream:
+            workbook = openpyxl.load_workbook(stream, read_only=True, data_only=True)
+            if UNIFORM_POLICY_SHEET not in workbook.sheetnames:
+                return False
+            worksheet = workbook[UNIFORM_POLICY_SHEET]
+            header_values = next(worksheet.iter_rows(min_row=1, max_row=1, values_only=True), ())
+            raw_headers = [
+                (index, str(value or "").strip())
+                for index, value in enumerate(header_values)
+                if str(value or "").strip()
+            ]
+            _validate_policy_headers(raw_headers)
+            return True
     except Exception:
         return False
     finally:

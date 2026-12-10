@@ -547,3 +547,75 @@ def bind_dynamic_wraplength(
 
     container.bind("<Configure>", _on_configure, add="+")
     return _refresh
+
+
+def attach_tooltip(
+    widget: Any,
+    text_source: str | Callable[[], str],
+    *,
+    delay_ms: int = 350,
+    wraplength: int = 420,
+) -> None:
+    """Attach a lightweight hover tooltip to a Tk widget without altering focus or grab."""
+    state: dict[str, Any] = {"after_id": None, "tip": None}
+
+    def _hide(_event: Any = None) -> None:
+        after_id = state.pop("after_id", None)
+        if after_id is not None:
+            try:
+                widget.after_cancel(after_id)
+            except Exception:
+                pass
+        tip = state.pop("tip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+
+    def _show() -> None:
+        state["after_id"] = None
+        try:
+            if not widget.winfo_exists():
+                return
+            text = str(text_source() if callable(text_source) else text_source or "").strip()
+            if not text:
+                return
+            tip = tk.Toplevel(widget)
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            label = tk.Label(
+                tip,
+                text=text,
+                justify="left",
+                wraplength=wraplength,
+                bg="#0f172a",
+                fg="#f8fafc",
+                font=("Segoe UI", 8),
+                padx=8,
+                pady=5,
+                relief="solid",
+                bd=1,
+            )
+            label.pack()
+            x = widget.winfo_rootx() + 12
+            y = widget.winfo_rooty() + widget.winfo_height() + 6
+            tip.wm_geometry(f"+{x}+{y}")
+            state["tip"] = tip
+        except Exception:
+            _hide()
+
+    def _schedule(_event: Any = None) -> None:
+        _hide()
+        try:
+            state["after_id"] = widget.after(delay_ms, _show)
+        except Exception:
+            pass
+
+    try:
+        widget.bind("<Enter>", _schedule, add="+")
+        widget.bind("<Leave>", _hide, add="+")
+        widget.bind("<ButtonPress>", _hide, add="+")
+        widget.bind("<Destroy>", _hide, add="+")
+    except Exception:
+        pass

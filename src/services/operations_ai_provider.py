@@ -31,6 +31,13 @@ CAGENT_RESULT_STATUSES = frozenset({
     "timed_out",
 })
 
+CAGENT_AUTH_STATES = frozenset({
+    "",
+    "auth_required",
+    "session_expired",
+    "transient_error",
+})
+
 CAGENT_AUTH_MODES = frozenset({
     "none",
     "bearer_env",
@@ -332,10 +339,13 @@ class CagentGuidanceResult:
     cited_evidence_ids: tuple[str, ...] = ()
     request_started_at: float | None = None
     packet_id: str = ""
+    auth_state: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in CAGENT_RESULT_STATUSES:
             raise ValueError(f"CagentGuidanceResult.status ('{self.status}') không hợp lệ.")
+        if self.auth_state not in CAGENT_AUTH_STATES:
+            raise ValueError(f"CagentGuidanceResult.auth_state ('{self.auth_state}') không hợp lệ.")
         if not isinstance(self.provider_label, str) or not self.provider_label.strip():
             raise ValueError("CagentGuidanceResult.provider_label không được để trống.")
         if not isinstance(self.limitation, str) or not self.limitation.strip():

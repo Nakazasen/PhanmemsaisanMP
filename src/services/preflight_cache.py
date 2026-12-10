@@ -10,13 +10,25 @@ from pathlib import Path
 import tempfile
 from typing import Callable, Iterable
 
-from src.services.fiscal_run import FiscalRunContext, RunPreflightReport, preflight_fiscal_run
+from src.parsers.manual_headcount import BUS_DRIVER_FILENAME
+from src.services.fiscal_run import (
+    FiscalRunContext,
+    RunPreflightReport,
+    SourceCheck,
+    SourceIssue,
+    _is_valid_exchange_rate,
+    _validate_bus_headcount_csv,
+    _validate_manual_input_store,
+    preflight_fiscal_run,
+    sha256_file,
+)
 from src.services.project_config import launcher_config_path
 
 CACHE_SCHEMA_VERSION = 2
 FINGERPRINT_RULE_VERSION = 2
 CACHE_FILENAME = "preflight_cache.json"
 MAX_CACHE_ENTRIES = 32
+_SQLITE_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
 
 
 def default_preflight_cache_path(local_app_data: str | None = None) -> str:
@@ -50,17 +62,67 @@ def _file_stat(path: Path) -> dict[str, object]:
     }
 
 
-def _directory_snapshot(path: str | os.PathLike[str] | None) -> list[dict[str, object]]:
+def _excluded_manual_paths(context: FiscalRunContext) -> frozenset[str]:
+    """Collect normalized manual SQLite store and sidecar paths excluded from workbook hashing."""
+    raw = str(context.manual_input_store or "").strip()
+    if not raw or "\x00" in raw:
+        return frozenset()
+    excluded: set[str] = set()
+    for suffix in _SQLITE_SIDECAR_SUFFIXES:
+        variant = f"{raw}{suffix}"
+        normalized = _normalized_path(variant)
+        if normalized:
+            excluded.add(normalized)
+        try:
+            excluded.add(os.path.normcase(os.path.realpath(variant)))
+        except (OSError, ValueError):
+            pass
+    return frozenset(excluded)
+
+
+def _is_excluded_candidate(
+    candidate: Path,
+    excluded_paths: frozenset[str],
+    excluded_filenames: frozenset[str],
+) -> bool:
+    if excluded_filenames and candidate.name.casefold() in excluded_filenames:
+        return True
+    if not excluded_paths:
+        return False
+    if _normalized_path(candidate) in excluded_paths:
+        return True
+    try:
+        return os.path.normcase(os.path.realpath(candidate)) in excluded_paths
+    except (OSError, ValueError):
+        return False
+
+
+def _directory_snapshot(
+    path: str | os.PathLike[str] | None,
+    *,
+    excluded_paths: frozenset[str] = frozenset(),
+    excluded_filenames: frozenset[str] = frozenset(),
+) -> list[dict[str, object]]:
     """Return a cheap recursive stat snapshot without opening source workbooks."""
     if not path:
         return []
     root = Path(path)
     if not root.is_dir():
         return [_file_stat(root)]
-    rows: list[dict[str, object]] = [_file_stat(root)]
+    # Omit volatile directory mtime_ns (matching _annual_source_snapshot) so
+    # creating SQLite sidecars or atomically replacing bus_headcount_manual.csv
+    # inside headcount_source_dir does not invalidate the workbook scan cache.
+    rows: list[dict[str, object]] = [{
+        "path": _normalized_path(root),
+        "kind": "directory",
+    }]
     try:
         candidates = sorted(
-            (candidate for candidate in root.rglob("*") if candidate.is_file()),
+            (
+                candidate for candidate in root.rglob("*")
+                if candidate.is_file()
+                and not _is_excluded_candidate(candidate, excluded_paths, excluded_filenames)
+            ),
             key=lambda candidate: os.path.normcase(str(candidate.relative_to(root))),
         )
     except OSError:
@@ -75,7 +137,12 @@ def _directory_snapshot(path: str | os.PathLike[str] | None) -> list[dict[str, o
     return rows
 
 
-def _annual_source_snapshot(path: str | os.PathLike[str] | None) -> list[dict[str, object]]:
+def _annual_source_snapshot(
+    path: str | os.PathLike[str] | None,
+    *,
+    excluded_paths: frozenset[str] = frozenset(),
+    excluded_filenames: frozenset[str] = frozenset(),
+) -> list[dict[str, object]]:
     """Snapshot only top-level files consumed by the annual source inventory."""
     if not path:
         return []
@@ -89,8 +156,12 @@ def _annual_source_snapshot(path: str | os.PathLike[str] | None) -> list[dict[st
     relevant_suffixes = {".xls", ".xlsx", ".xlsm", ".csv"}
     try:
         candidates = sorted(
-            (candidate for candidate in root.iterdir()
-             if candidate.is_file() and candidate.suffix.lower() in relevant_suffixes),
+            (
+                candidate for candidate in root.iterdir()
+                if candidate.is_file()
+                and candidate.suffix.lower() in relevant_suffixes
+                and not _is_excluded_candidate(candidate, excluded_paths, excluded_filenames)
+            ),
             key=lambda candidate: candidate.name.casefold(),
         )
     except OSError:
@@ -107,20 +178,22 @@ def preflight_fingerprint_payload(
     *,
     extra_paths: Iterable[str | os.PathLike[str]] = (),
 ) -> dict[str, object]:
+    excluded_paths = _excluded_manual_paths(context)
+    excluded_filenames = frozenset({BUS_DRIVER_FILENAME.casefold()})
     direct_paths = (
         context.template_path,
         context.uniform_policy_path,
-        context.manual_input_store,
         *tuple(extra_paths),
     )
     return {
         "fingerprint_rule_version": FINGERPRINT_RULE_VERSION,
         "application_version": context.application_version,
         "fiscal_year": context.fiscal_year,
-        "exchange_rate": context.exchange_rate,
+        "exchange_rate_valid": _is_valid_exchange_rate(context.exchange_rate),
         "exchange_rate_source": context.exchange_rate_source,
         "reference_policy": context.reference_policy,
         "project_root": _normalized_path(context.project_root),
+        "manual_input_store": _normalized_path(context.manual_input_store),
         "operational_database_path": _normalized_path(context.operational_database_path),
         "paths": [_file_stat(Path(path)) for path in direct_paths if path],
         "template_snapshot": (
@@ -128,8 +201,16 @@ def preflight_fingerprint_payload(
             if context.template_path and Path(context.template_path).is_dir()
             else []
         ),
-        "source_snapshot": _annual_source_snapshot(context.source_dir),
-        "headcount_snapshot": _directory_snapshot(context.headcount_source_dir),
+        "source_snapshot": _annual_source_snapshot(
+            context.source_dir,
+            excluded_paths=excluded_paths,
+            excluded_filenames=excluded_filenames,
+        ),
+        "headcount_snapshot": _directory_snapshot(
+            context.headcount_source_dir,
+            excluded_paths=excluded_paths,
+            excluded_filenames=excluded_filenames,
+        ),
     }
 
 
@@ -182,12 +263,131 @@ def _write_cache(path: str, payload: dict[str, object]) -> None:
         raise
 
 
+def _safe_file_checksum(path_text: str) -> str | None:
+    if not path_text or "\x00" in path_text:
+        return None
+    try:
+        candidate = Path(path_text)
+        return sha256_file(candidate) if candidate.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _refresh_volatile_preflight_report(
+    context: FiscalRunContext,
+    report: RunPreflightReport,
+) -> RunPreflightReport:
+    """Re-run cheap fail-closed checks excluded from the workbook scan fingerprint."""
+    issues = [
+        issue for issue in report.issues
+        if issue.category not in {"exchange_rate", "manual_inputs"}
+    ]
+    exchange_issue: SourceIssue | None = None
+    if not _is_valid_exchange_rate(context.exchange_rate) or not str(context.exchange_rate_source or "").strip():
+        exchange_issue = SourceIssue(
+            "exchange_rate",
+            "",
+            None,
+            "Tỷ giá không hợp lệ hoặc chưa có nguồn truy vết.",
+            "Nhập tỷ giá dương và nêu rõ nguồn đã được duyệt (ví dụ FORM!B2).",
+        )
+        issues.append(exchange_issue)
+
+    store_text = str(context.manual_input_store or "")
+    manual_store_error = _validate_manual_input_store(context)
+    manual_issue: SourceIssue | None = None
+    if manual_store_error:
+        manual_issue = SourceIssue(
+            "manual_inputs",
+            store_text,
+            context.fiscal_year,
+            manual_store_error,
+            f"Dùng kho raw/FY{context.fiscal_year}/manual_inputs.db với từng dòng mang fiscal_year={context.fiscal_year}.",
+        )
+        issues.append(manual_issue)
+
+    bus_csv_error, bus_csv_path = _validate_bus_headcount_csv(context)
+    bus_issue: SourceIssue | None = None
+    if bus_csv_error:
+        bus_issue = SourceIssue(
+            "manual_inputs",
+            bus_csv_path,
+            context.fiscal_year,
+            bus_csv_error,
+            "Kiểm tra tiêu đề, mã CC trùng hoặc giá trị số nguyên không âm trong bus_headcount_manual.csv (đóng Excel nếu tệp đang mở).",
+            code="BUS_HEADCOUNT_CSV_INVALID",
+        )
+        issues.append(bus_issue)
+
+    refreshed_checks: list[SourceCheck] = []
+    bus_name_cf = BUS_DRIVER_FILENAME.casefold()
+    for check in report.checks:
+        if check.category == "exchange_rate":
+            refreshed_checks.append(
+                SourceCheck(
+                    category="exchange_rate",
+                    selected_path=context.exchange_rate_source,
+                    detected_fiscal_year=None,
+                    expected_fiscal_year=context.fiscal_year,
+                    status="FAILED" if exchange_issue else "OK",
+                    checksum=None,
+                    reason=(
+                        exchange_issue.reason
+                        if exchange_issue
+                        else f"Tỷ giá {context.exchange_rate:,.6g} từ {context.exchange_rate_source}."
+                    ),
+                    required_action=exchange_issue.action if exchange_issue else "",
+                )
+            )
+            continue
+        if check.category == "manual_inputs":
+            selected_name = os.path.basename(check.selected_path).casefold() if check.selected_path else ""
+            if selected_name == bus_name_cf:
+                continue
+            refreshed_checks.append(
+                SourceCheck(
+                    category="manual_inputs",
+                    selected_path=store_text,
+                    detected_fiscal_year=context.fiscal_year if manual_issue else check.detected_fiscal_year,
+                    expected_fiscal_year=context.fiscal_year,
+                    status="FAILED" if manual_issue else "OK",
+                    checksum=_safe_file_checksum(store_text),
+                    reason=manual_issue.reason if manual_issue else "Đã xác nhận nguồn phù hợp với lần chạy.",
+                    required_action=manual_issue.action if manual_issue else "",
+                )
+            )
+            continue
+        refreshed_checks.append(check)
+
+    if bus_issue is not None and refreshed_checks:
+        refreshed_checks.append(
+            SourceCheck(
+                category="manual_inputs",
+                selected_path=bus_csv_path,
+                detected_fiscal_year=context.fiscal_year,
+                expected_fiscal_year=context.fiscal_year,
+                status="FAILED",
+                checksum=_safe_file_checksum(bus_csv_path),
+                reason=bus_issue.reason,
+                required_action=bus_issue.action,
+            )
+        )
+
+    return RunPreflightReport(
+        report.fiscal_year,
+        tuple(issues),
+        dict(report.resolved_sources),
+        tuple(refreshed_checks),
+    )
+
+
 def get_cached_preflight(
     context: FiscalRunContext,
     *,
     cache_path: str | None = None,
     extra_paths: Iterable[str | os.PathLike[str]] = (),
     fingerprint: str | None = None,
+    revalidate_volatile: bool = True,
 ) -> RunPreflightReport | None:
     path = cache_path or default_preflight_cache_path()
     fingerprint = fingerprint or preflight_fingerprint(context, extra_paths=extra_paths)
@@ -200,6 +400,8 @@ def get_cached_preflight(
         return None
     if report.fiscal_year != context.fiscal_year:
         return None
+    if revalidate_volatile:
+        return _refresh_volatile_preflight_report(context, report)
     return report
 
 
@@ -247,8 +449,11 @@ def cached_preflight_fiscal_run(
             cache_path=cache_path,
             extra_paths=extra_paths,
             fingerprint=lookup_fingerprint,
+            revalidate_volatile=False,
         )
         if cached is not None:
+            if checker is preflight_fiscal_run or bool(cached.checks) or bool(cached.issues):
+                cached = _refresh_volatile_preflight_report(context, cached)
             return cached, True
     report = checker(context)
     # The checker or concurrent startup initialization may legitimately update

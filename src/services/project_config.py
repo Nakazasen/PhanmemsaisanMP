@@ -14,6 +14,19 @@ from typing import Any
 PROJECT_CONFIG_FILENAME = "project.json"
 LAUNCHER_CONFIG_FILENAME = "launcher.json"
 PROJECT_CONFIG_VERSION = 1
+MIN_FISCAL_YEAR = 2000
+MAX_FISCAL_YEAR = 2100
+
+
+def parse_fiscal_year(value: object) -> int | None:
+    """Return a valid 4-digit fiscal year in [2000, 2100], or None otherwise."""
+    if isinstance(value, bool) or value is None:
+        return None
+    raw = str(value).strip()
+    if len(raw) != 4 or not (raw.isascii() and raw.isdigit()):
+        return None
+    year = int(raw)
+    return year if MIN_FISCAL_YEAR <= year <= MAX_FISCAL_YEAR else None
 
 
 @dataclass(frozen=True)
@@ -134,8 +147,12 @@ class ProjectConfig:
             }
             for argument, key in aliases.items():
                 if argument in paths:
-                    value = paths[argument]
-                    candidate_entry[key] = "" if not value else _portable_path(self.resolve_path(value), self.root_dir)
+                    resolved = self.resolve_path(paths[argument])
+                    candidate_entry[key] = "" if not resolved else _portable_path(resolved, self.root_dir)
+            if "uniform_policy_prefer_shared" in paths:
+                candidate_entry["uniform_policy_prefer_shared"] = bool(paths["uniform_policy_prefer_shared"])
+            elif "uniform_policy_path" in paths:
+                candidate_entry["uniform_policy_prefer_shared"] = candidate_entry.get("uniform_policy", "") == ""
             if "manual_special_legacy_starts" in paths:
                 raw_starts = paths["manual_special_legacy_starts"] or {}
                 if not isinstance(raw_starts, dict):
@@ -218,7 +235,13 @@ class ProjectConfig:
         raw_dir = os.path.join(root, "raw", f"FY{year}")
         if key in fiscal_years:
             entry = fiscal_years[key]
-            if isinstance(entry, dict) and not str(entry.get("uniform_policy") or "").strip() and year == 2027:
+            prefer_shared = bool(entry.get("uniform_policy_prefer_shared", False)) if isinstance(entry, dict) else False
+            if (
+                isinstance(entry, dict)
+                and not prefer_shared
+                and not str(entry.get("uniform_policy") or "").strip()
+                and year == 2027
+            ):
                 candidate = os.path.join(root, "raw", "Cải tiến nhập dữ liệu chung vào file MPnew 10.07.2026.xlsx")
                 candidate_fy = os.path.join(raw_dir, "Cải tiến nhập dữ liệu chung vào file MPnew 10.07.2026.xlsx")
                 healed = False
@@ -278,8 +301,9 @@ class ProjectConfig:
         ):
             uniform = ""
 
-        # Self-heal missing, empty, or dead uniform policy paths
-        if not uniform or not os.path.isfile(uniform):
+        prefer_shared = bool(entry.get("uniform_policy_prefer_shared", False))
+        # Self-heal missing, empty, or dead uniform policy paths unless explicitly unpinned to follow shared LAN.
+        if not (prefer_shared and not uniform) and (not uniform or not os.path.isfile(uniform)):
             candidate_names: list[str] = []
             if not uniform:
                 if year == 2027:
@@ -380,9 +404,48 @@ class ProjectConfig:
         confirmations = self.form_confirmations(fiscal_year)
         confirmations[checksum] = dict(record)
 
-    def update_fiscal_paths(self, fiscal_year: int, **paths: str | None) -> None:
+    def update_fiscal_paths(self, fiscal_year: int, **paths: Any) -> None:
         year = int(fiscal_year)
         self.update_storage_paths(year, **paths)
+
+    def get_last_fiscal_year(self, default: int | None = None) -> int | None:
+        """Return the last valid fiscal year stored for this project, or *default*."""
+        parsed = parse_fiscal_year(self.data.get("last_fiscal_year"))
+        return parsed if parsed is not None else default
+
+    def set_last_fiscal_year(self, fiscal_year: object) -> bool:
+        """Record a valid 4-digit fiscal year on this project; return True if changed."""
+        parsed = parse_fiscal_year(fiscal_year)
+        if parsed is None:
+            return False
+        if self.data.get("last_fiscal_year") == parsed:
+            return False
+        self.data["last_fiscal_year"] = parsed
+        return True
+
+    def valid_fiscal_years(self) -> list[int]:
+        """Return sorted valid 4-digit fiscal years present in ``fiscal_years``."""
+        years: set[int] = set()
+        for raw_year in self.data.get("fiscal_years", {}):
+            parsed = parse_fiscal_year(raw_year)
+            if parsed is not None:
+                years.add(parsed)
+        return sorted(years)
+
+    def configured_uniform_policy_path(self, fiscal_year: int) -> str | None:
+        """Return the explicitly configured uniform policy path without mutating config."""
+        entry = self.data.get("fiscal_years", {}).get(str(int(fiscal_year)))
+        if not isinstance(entry, dict):
+            return None
+        uniform = self.resolve_path(entry.get("uniform_policy"))
+        if not uniform:
+            return None
+        generated_placeholder = os.path.join(
+            self.root_dir, "docs", f"MP{int(fiscal_year)}", "uniform_eligibility.xlsx"
+        )
+        if self._same_path(uniform, generated_placeholder) and not os.path.isfile(uniform):
+            return None
+        return uniform
 
     def save(self) -> None:
         os.makedirs(self.root_dir, exist_ok=True)
