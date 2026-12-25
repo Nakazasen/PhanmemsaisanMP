@@ -102,7 +102,8 @@ def _make_policy_table(rows: list[tuple[str, str, set[str]]], extra_cols: list[s
 
 # --- Mục 1: Uniform policy store & partial per-CC coverage ---
 
-def test_uniform_policy_store_roundtrip_inherit_and_sync(tmp_path):
+def test_uniform_policy_store_roundtrip_inherit_and_sync(tmp_path, monkeypatch):
+    monkeypatch.setenv("MP_MANAGER_SHARED_POLICY_DIR", str(tmp_path / "_no_shared_policy"))
     p2028 = Path(default_uniform_policy_path(tmp_path, 2028))
     table = _make_policy_table(
         [

@@ -390,3 +390,156 @@ def test_previous_fy_legacy_inheritance_keeps_code_description_but_clears_money(
         source_workbook.close()
     assert len(messages) == 1
     assert "1412000030" in messages[0]
+
+
+def _make_form_like_output(path: Path, *, common_end_row: int, max_template_row: int = 120) -> None:
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "内訳ﾘｽﾄ(4～3月)"
+    for row in range(38, common_end_row + 1):
+        sheet.cell(row, 2).value = 5000000000 + row
+        sheet.cell(row, 3).value = (
+            f'=IFERROR(IF(VLOOKUP($B{row},勘定科目!$A:$H,'
+            f'HLOOKUP($E$5,勘定科目!$F$1:$H$2,2,0),0)="","",'
+            f'VLOOKUP($B{row},勘定科目!$A:$E,2,0)),"")'
+        )
+        sheet.cell(row, 4).value = f'=IF(C{row}="","",VLOOKUP($B{row},勘定科目!$A:$E,4,0))'
+        sheet.cell(row, 6).value = row * 100
+        sheet.cell(row, 18).value = f"=SUM(F{row}:Q{row})"
+        sheet.cell(row, 19).value = f"common-{row}"
+    # Preserve sheet max_row via styling on blank template rows down to max_template_row.
+    blank_fill = PatternFill("solid", fgColor="FFCCFFFF")
+    for row in range(common_end_row + 1, max_template_row + 1):
+        sheet.cell(row, 6).fill = blank_fill
+    workbook.create_sheet("勘定科目")
+    workbook.save(path)
+    workbook.close()
+
+
+def test_form_workbook_restores_lookup_and_total_formulas_below_separator_and_preserves_new_manual_rows(tmp_path):
+    first = tmp_path / "MP_CC_1412000039_run1.xlsx"
+    rerun = tmp_path / "MP_CC_1412000039_run2.xlsx"
+    _make_form_like_output(first, common_end_row=54, max_template_row=120)
+
+    res1 = preserve_manual_special_cost_section(first, "1412000039")
+    assert res1["common_end_row"] == 54
+    assert res1["manual_start_row"] == 56
+    assert res1["manual_rows_preserved"] == 0
+
+    wb = openpyxl.load_workbook(first, data_only=False)
+    try:
+        ws = wb["内訳ﾘｽﾄ(4～3月)"]
+        assert ws["S55"].value == "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
+        assert "VLOOKUP($B55,勘定科目!$A:$H" in str(ws["C55"].value)
+        assert ws["D55"].value == '=IF(C55="","",VLOOKUP($B55,勘定科目!$A:$E,4,0))'
+        assert ws["R55"].value is None
+        for blank_row in (56, 57, 100, 120):
+            assert f"VLOOKUP($B{blank_row},勘定科目!$A:$H" in str(ws.cell(blank_row, 3).value)
+            assert ws.cell(blank_row, 4).value == f'=IF(C{blank_row}="","",VLOOKUP($B{blank_row},勘定科目!$A:$E,4,0))'
+            assert ws.cell(blank_row, 18).value == f"=SUM(F{blank_row}:Q{blank_row})"
+
+        # User enters 2 manual rows in Excel below CHI PHÍ RIÊNG.
+        ws["B56"].value = 5005246281
+        ws["F56"].value = 150000
+        ws["S56"].value = "Chi phí riêng mới 1"
+        ws["B57"].value = 5005246288
+        ws["G57"].value = 250000
+        ws["S57"].value = "Chi phí riêng mới 2"
+        wb.save(first)
+    finally:
+        wb.close()
+
+    # Rerun with a grown common block (54 -> 58): formula-only tail rows must NOT
+    # inflate common_end or manual rows, while user-added rows 56-57 MUST survive.
+    _make_form_like_output(rerun, common_end_row=58, max_template_row=120)
+    res2 = preserve_manual_special_cost_section(rerun, "1412000039", source_workbook_path=first)
+    assert res2["common_end_row"] == 58
+    assert res2["manual_start_row"] == 60
+    assert res2["manual_rows_preserved"] == 2
+    assert res2["manual_end_row"] == 61
+
+    wb2 = openpyxl.load_workbook(rerun, data_only=False)
+    try:
+        ws2 = wb2["内訳ﾘｽﾄ(4～3月)"]
+        assert ws2["S59"].value == "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
+        assert ws2["B60"].value == 5005246281
+        assert ws2["S60"].value == "Chi phí riêng mới 1"
+        assert "VLOOKUP($B60,勘定科目!$A:$H" in str(ws2["C60"].value)
+        assert ws2["D60"].value == '=IF(C60="","",VLOOKUP($B60,勘定科目!$A:$E,4,0))'
+        assert ws2["R60"].value == "=SUM(F60:Q60)"
+        assert ws2["B61"].value == 5005246288
+        assert ws2["S61"].value == "Chi phí riêng mới 2"
+        assert ws2["R61"].value == "=SUM(F61:Q61)"
+        # Trailing blank rows below preserved manual rows keep intact formulas.
+        assert "VLOOKUP($B62,勘定科目!$A:$H" in str(ws2["C62"].value)
+        assert ws2["R62"].value == "=SUM(F62:Q62)"
+        assert "VLOOKUP($B120,勘定科目!$A:$H" in str(ws2["C120"].value)
+        assert ws2["R120"].value == "=SUM(F120:Q120)"
+    finally:
+        wb2.close()
+
+
+def test_form_workbook_previous_fy_inheritance_clears_months_but_keeps_lookup_and_sum_formulas(tmp_path):
+    source = tmp_path / "FY2027_CC.xlsx"
+    generated = tmp_path / "FY2028_CC.xlsx"
+    _make_form_like_output(source, common_end_row=50, max_template_row=100)
+    preserve_manual_special_cost_section(source, "1412000039")
+    wb = openpyxl.load_workbook(source, data_only=False)
+    try:
+        ws = wb["内訳ﾘｽﾄ(4～3月)"]
+        ws["B52"].value = 5005246286
+        ws["F52"].value = 999000
+        ws["S52"].value = "Chi phí kế thừa"
+        wb.save(source)
+    finally:
+        wb.close()
+
+    _make_form_like_output(generated, common_end_row=54, max_template_row=100)
+    res = preserve_manual_special_cost_section(
+        generated,
+        "1412000039",
+        source_workbook_path=source,
+        source_kind="previous_fiscal_year",
+    )
+    assert res["manual_rows_preserved"] == 1
+    assert res["manual_start_row"] == 56
+
+    wb_out = openpyxl.load_workbook(generated, data_only=False)
+    try:
+        ws_out = wb_out["内訳ﾘｽﾄ(4～3月)"]
+        assert ws_out["B56"].value == 5005246286
+        assert ws_out["S56"].value == "Chi phí kế thừa"
+        assert ws_out["F56"].value is None
+        assert "VLOOKUP($B56,勘定科目!$A:$H" in str(ws_out["C56"].value)
+        assert ws_out["D56"].value == '=IF(C56="","",VLOOKUP($B56,勘定科目!$A:$E,4,0))'
+        assert ws_out["R56"].value == "=SUM(F56:Q56)"
+        assert "VLOOKUP($B100,勘定科目!$A:$H" in str(ws_out["C100"].value)
+        assert ws_out["R100"].value == "=SUM(F100:Q100)"
+    finally:
+        wb_out.close()
+
+
+def test_form_workbook_caps_blank_formula_restoration_on_bloated_max_row(tmp_path):
+    bloated = tmp_path / "bloated_form.xlsx"
+    _make_form_like_output(bloated, common_end_row=54, max_template_row=100)
+    wb = openpyxl.load_workbook(bloated, data_only=False)
+    try:
+        # Simulate accidental column formatting extending ws.max_row far past FORM range.
+        wb["内訳ﾘｽﾄ(4～3月)"].cell(5000, 6).fill = PatternFill("solid", fgColor="FFCCFFFF")
+        wb.save(bloated)
+    finally:
+        wb.close()
+
+    preserve_manual_special_cost_section(bloated, "1412000039")
+
+    wb_after = openpyxl.load_workbook(bloated, data_only=False)
+    try:
+        ws_after = wb_after["内訳ﾘｽﾄ(4～3月)"]
+        assert "VLOOKUP($B1050,勘定科目!$A:$H" in str(ws_after["C1050"].value)
+        assert ws_after["R1050"].value == "=SUM(F1050:Q1050)"
+        assert ws_after["C1051"].value is None
+        assert ws_after["R1051"].value is None
+        assert ws_after["C5000"].value is None
+        assert ws_after["R5000"].value is None
+    finally:
+        wb_after.close()

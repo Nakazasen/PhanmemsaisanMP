@@ -540,7 +540,7 @@ class TestPostingMonthLogic(unittest.TestCase):
             (f"alloc_{rid}",),
         ).fetchone()
         self.assertIn("source_month=202605", row["description"])
-        self.assertIn("formula_expr=(2+0)*1", row["description"])
+        self.assertIn("formula_expr=2*1", row["description"])
         self.assertEqual(_missing_areas(conn, cc), {"headcount_event_delta": 2})
         conn.close()
 

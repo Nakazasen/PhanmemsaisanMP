@@ -16,6 +16,10 @@ import openpyxl
 from openpyxl.formula.translate import Translator
 
 from src.utils import excel_helpers as helpers
+from src.engine.complete_v1_source_order_writer import (
+    is_template_formula_cell,
+    restore_manual_section_template_formulas,
+)
 from src.engine.output_cost_row_ordering import has_saved_cost_row_order, restore_cost_layout
 
 
@@ -76,7 +80,9 @@ def _find_hub_sheet(workbook):
 def _row_has_content(worksheet, row: int) -> bool:
     for column in range(FIRST_COST_COLUMN, LAST_COST_COLUMN + 1):
         cell = worksheet.cell(row, column)
-        if cell.value not in (None, "") or cell.comment is not None:
+        if cell.comment is not None:
+            return True
+        if cell.value not in (None, "") and not is_template_formula_cell(column, cell.value):
             return True
     return False
 
@@ -231,6 +237,7 @@ def _snapshot_manual_section(
                     f"Dấu mốc chi phí riêng của CC {cc_code} trỏ tới sheet không tồn tại: {sheet_name}."
                 )
             worksheet = workbook[sheet_name]
+            end_row = max(end_row, _last_content_row(worksheet, start_row))
 
         rows: list[_RowSnapshot] = []
         for row in range(start_row, end_row + 1):
@@ -365,6 +372,13 @@ def preserve_manual_special_cost_section(
             target_dimension.hidden = source_row.hidden
 
         manual_end = manual_start + len(manual_rows) - 1
+        restore_manual_section_template_formulas(
+            workbook,
+            worksheet,
+            separator_row=separator_row,
+            manual_start_row=manual_start,
+            manual_end_row=manual_end,
+        )
         _write_metadata(
             workbook,
             sheet_name=worksheet.title,

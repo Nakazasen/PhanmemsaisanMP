@@ -674,6 +674,8 @@ def test_mapped_tkinter_cost_row_ordering_cjk_width_heading_and_empty_drop_top_s
             entries.append({"order": str(idx), "category": "ga", "filename": fname, "enabled": "1", "status": "recognized"})
         write_source_manifest_xlsx(str(src_dir), entries)
         app.source_dir = tk.StringVar(root, value=str(src_dir))
+        app.headcount_source_dir = tk.StringVar(root, value="")
+        app.fiscal_year = tk.StringVar(root, value="2027")
         app._source_order_editor = None
         app.log = lambda _msg: None
         app._mark_preflight_stale = lambda **_kw: None
@@ -696,3 +698,117 @@ def test_mapped_tkinter_cost_row_ordering_cjk_width_heading_and_empty_drop_top_s
         src_editor.destroy()
     finally:
         root.destroy()
+
+
+def test_cost_row_ordering_ignores_template_formula_tail_and_restores_formulas_on_save_reset_and_restore(tmp_path):
+    from openpyxl.styles import PatternFill
+    from src.engine.output_cost_row_ordering import (
+        read_cost_rows,
+        reset_cost_row_order,
+        restore_cost_layout,
+        save_cost_row_order,
+    )
+
+    wb_path = tmp_path / f"MP_CC_{CC_CODE}.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = SHEET_NAME
+    blue = PatternFill("solid", fgColor="FFCCFFFF")
+    for r in range(38, 121):
+        ws.cell(r, 6).fill = blue
+    ws.cell(38, 2).value = 5005066281
+    ws.cell(38, 6).value = 1000
+    ws.cell(38, 18).value = "=SUM(F38:Q38)"
+    ws.cell(38, 19).value = "Electric"
+    ws.cell(39, 2).value = 5005056281
+    ws.cell(39, 6).value = 2000
+    ws.cell(39, 18).value = "=SUM(F39:Q39)"
+    ws.cell(39, 19).value = "Tiền gas"
+    wb.create_sheet("勘定科目")
+    wb.save(wb_path)
+    wb.close()
+
+    # Initial preservation writes separator at 40 and restores formulas 40..120.
+    preserve_manual_special_cost_section(wb_path, CC_CODE)
+
+    # User adds a manual cost row directly in Excel at row 41 (above the 42..120 formula tail).
+    wb_edit = openpyxl.load_workbook(wb_path, data_only=False)
+    try:
+        ws_edit = wb_edit[SHEET_NAME]
+        ws_edit["B41"].value = 5005246288
+        ws_edit["F41"].value = 50000
+        ws_edit["S41"].value = "Manual added in Excel"
+        wb_edit.save(wb_path)
+    finally:
+        wb_edit.close()
+
+    # read_cost_rows must ignore blank formula-only rows 42..120 and classify row 41 as manual.
+    rows = read_cost_rows(wb_path, CC_CODE)
+    assert [(r.row_kind, r.description) for r in rows] == [
+        ("common", "Electric"),
+        ("common", "Tiền gas"),
+        ("manual", "Manual added in Excel"),
+    ]
+
+    # Interleave manual row between Electric and Tiền gas, then save.
+    save_cost_row_order(wb_path, CC_CODE, [rows[0].row_id, rows[2].row_id, rows[1].row_id])
+    wb_saved = openpyxl.load_workbook(wb_path, data_only=False)
+    try:
+        ws_saved = wb_saved[SHEET_NAME]
+        assert ws_saved["S39"].value == "Manual added in Excel"
+        assert ws_saved["S41"].value == "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
+        assert "VLOOKUP($B41,勘定科目!$A:$H" in str(ws_saved["C41"].value)
+        assert ws_saved["D41"].value == '=IF(C41="","",VLOOKUP($B41,勘定科目!$A:$E,4,0))'
+        for blank_r in (42, 80, 120):
+            assert f"VLOOKUP($B{blank_r},勘定科目!$A:$H" in str(ws_saved.cell(blank_r, 3).value)
+            assert ws_saved.cell(blank_r, 4).value == f'=IF(C{blank_r}="","",VLOOKUP($B{blank_r},勘定科目!$A:$E,4,0))'
+            assert ws_saved.cell(blank_r, 18).value == f"=SUM(F{blank_r}:Q{blank_r})"
+    finally:
+        wb_saved.close()
+
+    # Restore layout onto a freshly generated FY2028 workbook (previous_fiscal_year).
+    fresh_path = tmp_path / f"MP_CC_{CC_CODE}_fy2028.xlsx"
+    wb_fresh = openpyxl.Workbook()
+    ws_fresh = wb_fresh.active
+    ws_fresh.title = SHEET_NAME
+    for r in range(38, 121):
+        ws_fresh.cell(r, 6).fill = blue
+    ws_fresh.cell(38, 2).value = 5005066281
+    ws_fresh.cell(38, 6).value = 1500
+    ws_fresh.cell(38, 18).value = "=SUM(F38:Q38)"
+    ws_fresh.cell(38, 19).value = "Electric"
+    ws_fresh.cell(39, 2).value = 5005056281
+    ws_fresh.cell(39, 6).value = 2500
+    ws_fresh.cell(39, 18).value = "=SUM(F39:Q39)"
+    ws_fresh.cell(39, 19).value = "Tiền gas"
+    wb_fresh.create_sheet("勘定科目")
+    wb_fresh.save(fresh_path)
+    wb_fresh.close()
+
+    restore_cost_layout(fresh_path, CC_CODE, wb_path, source_kind="previous_fiscal_year")
+    wb_restored = openpyxl.load_workbook(fresh_path, data_only=False)
+    try:
+        ws_r = wb_restored[SHEET_NAME]
+        assert ws_r["S39"].value == "Manual added in Excel"
+        assert ws_r["F39"].value is None
+        assert "VLOOKUP($B39,勘定科目!$A:$H" in str(ws_r["C39"].value)
+        assert ws_r["R39"].value == "=SUM(F39:Q39)"
+        assert ws_r["S41"].value == "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
+        assert "VLOOKUP($B42,勘定科目!$A:$H" in str(ws_r["C42"].value)
+        assert ws_r["R120"].value == "=SUM(F120:Q120)"
+    finally:
+        wb_restored.close()
+
+    # Reset order back to default and confirm formulas below CHI PHÍ RIÊNG remain intact.
+    reset_cost_row_order(fresh_path, CC_CODE)
+    wb_reset = openpyxl.load_workbook(fresh_path, data_only=False)
+    try:
+        ws_rs = wb_reset[SHEET_NAME]
+        assert ws_rs["S40"].value == "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
+        assert ws_rs["S41"].value == "Manual added in Excel"
+        assert "VLOOKUP($B40,勘定科目!$A:$H" in str(ws_rs["C40"].value)
+        assert ws_rs["R41"].value == "=SUM(F41:Q41)"
+        assert "VLOOKUP($B42,勘定科目!$A:$H" in str(ws_rs["C42"].value)
+        assert ws_rs["R120"].value == "=SUM(F120:Q120)"
+    finally:
+        wb_reset.close()

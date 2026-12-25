@@ -1143,7 +1143,7 @@ class TestOperationsBusinessChatDialog(unittest.TestCase):
         dialog = OperationsBusinessChatDialog(self.root, "vi", open_history=lambda: None, ai_provider="gemini_web")
 
         with patch("src.ui.operations_assistant.request_gemini_web_business_guidance") as mock_req, \
-             patch("threading.Thread", side_effect=lambda target, args=(), daemon=True: type("DummyThread", (), {"start": lambda s: target(*args)})()):
+             patch("threading.Thread", side_effect=lambda target, args=(), kwargs=None, daemon=True: type("DummyThread", (), {"start": lambda s: target(*args, **(kwargs or {}))})()):
             from src.services.operations_ai_provider import CagentGuidanceResult
             mock_req.return_value = CagentGuidanceResult(
                 status="ready",

@@ -2416,7 +2416,45 @@ class TestNewHireAllocationIdentityDedupe(unittest.TestCase):
         ).fetchone()
         self.assertIn("new_staff=0", row["description"])
         self.assertIn("new_worker=3", row["description"])
-        self.assertIn("formula_expr=(0+3)*0", row["description"])
+        self.assertIn("formula_expr=3*0", row["description"])
+        conn.close()
+
+    def test_recruitment_health_omits_zero_term_when_only_staff_increases(self):
+        conn = _mk_conn()
+        cc_code = _seed_cc(conn)
+        periods = get_fy_months(2027)
+        staff_values = {period: 20 for period in ["202603", *periods]}
+        worker_values = {period: 0 for period in ["202603", *periods]}
+        staff_values.update({"202605": 20, "202606": 21})
+        self._insert_full_headcount_series(conn, cc_code, staff_values=staff_values, worker_values=worker_values)
+        rule_id = self._insert_allocation_rule(
+            conn, item_name="採用時健診 Khám sức khỏe khi tuyển dụng",
+            posting_month="翌月", unit_price=266250,
+        )
+
+        AllocationEngine(conn)._process_allocation_rules()
+
+        july = conn.execute(
+            "SELECT amount_vnd,description FROM fact_input_data WHERE source=? AND period='202607'",
+            (f"alloc_{rule_id}",),
+        ).fetchone()
+        self.assertIsNotNone(july)
+        self.assertAlmostEqual(float(july["amount_vnd"]), 266250.0)
+        self.assertIn("new_staff=1", july["description"])
+        self.assertIn("new_worker=0", july["description"])
+        self.assertIn("formula_expr=1*266250", july["description"])
+
+        tmpdir, output_path = self._export(conn, cc_code, "out_recruitment_health_staff_only.xlsx")
+        try:
+            workbook = openpyxl.load_workbook(output_path, data_only=False)
+            try:
+                ws = workbook[find_hub_sheet_name(workbook)]
+                july_col = 6 + periods.index("202607")
+                self.assertEqual(ws.cell(58, july_col).value, "=1*266250")
+            finally:
+                workbook.close()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
         conn.close()
 
     def test_recruitment_health_row_is_found_by_identity_after_rows_move(self):

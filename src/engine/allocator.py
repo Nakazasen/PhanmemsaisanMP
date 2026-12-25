@@ -1142,6 +1142,22 @@ class AllocationEngine:
         worker_new = self._get_event_delta(cc_code, source_period, "headcount_worker", rule=rule)
         return staff_new, worker_new
 
+    def _format_recruitment_health_formula(
+        self,
+        staff_new: float,
+        worker_new: float,
+        unit_price: float,
+    ) -> str:
+        """Omit +0/0+ when only one staffing group has new hires."""
+        price_text = self._format_formula_number(unit_price)
+        if staff_new > 0 and worker_new > 0:
+            return (
+                f"({self._format_formula_number(staff_new)}+"
+                f"{self._format_formula_number(worker_new)})*{price_text}"
+            )
+        headcount = staff_new if staff_new > 0 else worker_new
+        return f"{self._format_formula_number(headcount)}*{price_text}"
+
     def _new_hire_driver_delta(self, cc_code: object, period: str, driver_type: str, rule) -> float:
         """Return positive hires without allowing one personnel group to offset another.
 
@@ -1456,10 +1472,10 @@ class AllocationEngine:
                         )
                         if not target_acc:
                             continue
-                        formula = (
-                            f"({self._format_formula_number(staff_new)}+"
-                            f"{self._format_formula_number(worker_new)})*"
-                            f"{self._format_formula_number(unit_price)}"
+                        formula = self._format_recruitment_health_formula(
+                            staff_new,
+                            worker_new,
+                            unit_price,
                         )
                         description = (
                             f"Alloc: {rule['item_name']}|business_identity=recruitment_health|"

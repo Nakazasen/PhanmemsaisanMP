@@ -44,6 +44,12 @@ STAGED_SOURCE_GROUP_MARKER = "staged_source_group="
 STAGED_SOURCE_GROUP_RE = re.compile(r"staged_source_group=(\d+);\s*original_row=(\d+)")
 SOURCE_ORDER_METADATA_SHEET = "_mp2027_source_order_meta"
 ACCOUNT_MASTER_SHEET = "\u52d8\u5b9a\u79d1\u76ee"
+MAX_BLANK_TEMPLATE_FORMULA_ROW = 1050
+MANUAL_FORMULA_TAIL_BUFFER = 100
+_TEMPLATE_SUM_FORMULA_RE = re.compile(
+    r"^=\s*SUM\(\s*\$?F\$?(\d+)\s*:\s*\$?Q\$?(\d+)\s*\)$",
+    re.IGNORECASE,
+)
 NO_FILL = PatternFill(fill_type=None)
 MONTH_INPUT_FILL = PatternFill(fill_type="solid", fgColor="FFCCFFFF")
 MISSING_SEPARATE_COUNT_FILL = PatternFill(fill_type="solid", fgColor="FFC7CE")
@@ -264,6 +270,70 @@ def _lookup_name_formula(row: int) -> str:
 
 def _lookup_group_formula(row: int) -> str:
     return f'=IF(C{row}="","",VLOOKUP($B{row},{ACCOUNT_MASTER_SHEET}!$A:$E,4,0))'
+
+
+def is_template_formula_cell(column: int, value: object) -> bool:
+    """Return True when a cell holds only standard FORM lookup/total scaffolding."""
+    if column not in (LOOKUP_NAME_COL, LOOKUP_GROUP_COL, TOTAL_COL):
+        return False
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text.startswith("="):
+        return False
+    if column in (LOOKUP_NAME_COL, LOOKUP_GROUP_COL):
+        return ACCOUNT_MASTER_SHEET in text and "VLOOKUP(" in text.upper()
+    return bool(_TEMPLATE_SUM_FORMULA_RE.match(text))
+
+
+def restore_manual_section_template_formulas(
+    workbook,
+    worksheet,
+    *,
+    separator_row: int | None,
+    manual_start_row: int,
+    manual_end_row: int,
+    extra_rows: Iterable[int] = (),
+    skip_total_rows: Iterable[int] = (),
+) -> int:
+    """Restore FORM C/D/R lookup and total formulas from CHI PHÍ RIÊNG downward."""
+    if ACCOUNT_MASTER_SHEET not in getattr(workbook, "sheetnames", ()):
+        return 0
+    restored = 0
+    if separator_row is not None and int(separator_row) >= 1:
+        sep_row = int(separator_row)
+        if not _norm(worksheet.cell(sep_row, LOOKUP_NAME_COL).value):
+            worksheet.cell(sep_row, LOOKUP_NAME_COL).value = _lookup_name_formula(sep_row)
+            restored += 1
+        if not _norm(worksheet.cell(sep_row, LOOKUP_GROUP_COL).value):
+            worksheet.cell(sep_row, LOOKUP_GROUP_COL).value = _lookup_group_formula(sep_row)
+            restored += 1
+    start = max(1, int(manual_start_row))
+    raw_end = int(worksheet.max_row or 0)
+    manual_end = int(manual_end_row or 0)
+    capped_tail = max(
+        manual_end + MANUAL_FORMULA_TAIL_BUFFER,
+        min(raw_end, MAX_BLANK_TEMPLATE_FORMULA_ROW),
+    )
+    end = max(min(raw_end, capped_tail), manual_end, start)
+    skipped_totals = {int(row) for row in skip_total_rows}
+    target_rows = sorted(
+        {
+            *(int(row) for row in extra_rows if int(row) >= 1),
+            *range(start, end + 1),
+        }
+    )
+    for row in target_rows:
+        if not _norm(worksheet.cell(row, LOOKUP_NAME_COL).value):
+            worksheet.cell(row, LOOKUP_NAME_COL).value = _lookup_name_formula(row)
+            restored += 1
+        if not _norm(worksheet.cell(row, LOOKUP_GROUP_COL).value):
+            worksheet.cell(row, LOOKUP_GROUP_COL).value = _lookup_group_formula(row)
+            restored += 1
+        if row not in skipped_totals and not _norm(worksheet.cell(row, TOTAL_COL).value):
+            worksheet.cell(row, TOTAL_COL).value = f"=SUM(F{row}:Q{row})"
+            restored += 1
+    return restored
 
 
 def _ensure_lookup_formulas(ws, row: int) -> None:

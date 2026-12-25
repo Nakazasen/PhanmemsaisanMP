@@ -203,6 +203,7 @@ def test_refresh_cost_centers_seeds_empty_database_from_selected_form(tmp_path, 
     )
     app = object.__new__(MPManagerApp)
     app.project = type("Project", (), {"operational_database": str(tmp_path / "mp2027.db")})()
+    app.fiscal_year = Variable("2027")
     app.template_path = Variable(str(ROOT / "docs" / "MP2027" / "FORM.xlsx"))
     app.cc_code_filter = Variable()
     app._available_cc_choices = []
@@ -275,6 +276,7 @@ def test_refresh_cost_centers_uses_existing_database_without_reloading_form(tmp_
     monkeypatch.setattr(universal_app.messagebox, "showinfo", fail_if_reloaded)
     app = object.__new__(MPManagerApp)
     app.project = type("Project", (), {"operational_database": str(tmp_path / "mp2027.db")})()
+    app.fiscal_year = Variable("2027")
     app.template_path = Variable(str(ROOT / "docs" / "MP2027" / "FORM.xlsx"))
     app.cc_code_filter = Variable("1412000004 - 機器製造1課")
     app._available_cc_choices = ["1412000004 - 機器製造1課"]
@@ -426,6 +428,9 @@ def test_staffing_selection_changed_ignores_partial_fiscal_year_and_browse_passe
         def ensure_fiscal_year(self, fy):
             ensured.append(fy)
             return True
+
+        def set_last_fiscal_year(self, fy):
+            return False
 
         def fiscal_paths(self, fy):
             return type(

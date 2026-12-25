@@ -18,6 +18,8 @@ from openpyxl.formula.translate import Translator
 from src.engine.complete_v1_source_order_writer import (
     SOURCE_NOTE_RE,
     SOURCE_ORDER_METADATA_SHEET,
+    is_template_formula_cell,
+    restore_manual_section_template_formulas,
 )
 from src.utils import excel_helpers as helpers
 
@@ -179,11 +181,13 @@ def _hub_sheet(workbook):
 
 
 def _row_has_content(worksheet, row: int) -> bool:
-    return any(
-        worksheet.cell(row, column).value not in (None, "")
-        or worksheet.cell(row, column).comment is not None
-        for column in range(FIRST_COST_COLUMN, LAST_COST_COLUMN + 1)
-    )
+    for column in range(FIRST_COST_COLUMN, LAST_COST_COLUMN + 1):
+        cell = worksheet.cell(row, column)
+        if cell.comment is not None:
+            return True
+        if cell.value not in (None, "") and not is_template_formula_cell(column, cell.value):
+            return True
+    return False
 
 
 def _is_separator(worksheet, row: int) -> bool:
@@ -306,7 +310,7 @@ def _records_from_legacy(workbook, worksheet, cc_code: str) -> list[dict[str, ob
     records: list[dict[str, object]] = []
     manual_index = 0
     for sort_order, row in enumerate(_business_rows(worksheet), start=1):
-        if manual_start <= row <= manual_end:
+        if row >= manual_start:
             manual_index += 1
             row_kind = "manual"
             signature = f"manual|{manual_index}"
@@ -710,6 +714,24 @@ def _write_ordered_layout(
         else (last_common_target_row + 1)
     )
     manual_end_row = manual_start_row + len(manual_indices) - 1
+    manual_target_rows = [
+        int(entry["current_row"])
+        for entry in written
+        if entry["row_kind"] == "manual"
+    ]
+    formula_start_row = (
+        (separator_written_row + 1)
+        if separator_written_row is not None
+        else max(final_written_row + 1, manual_start_row)
+    )
+    restore_manual_section_template_formulas(
+        workbook,
+        worksheet,
+        separator_row=separator_written_row,
+        manual_start_row=formula_start_row,
+        manual_end_row=max(manual_end_row, final_written_row),
+        extra_rows=manual_target_rows,
+    )
     if sync_manual_meta_if_contiguous and all_manuals_trailing and (
         MANUAL_METADATA_SHEET in workbook.sheetnames
         or INVALID_LEGACY_MANUAL_METADATA_SHEET in workbook.sheetnames
