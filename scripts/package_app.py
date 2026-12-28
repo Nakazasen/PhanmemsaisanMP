@@ -48,6 +48,8 @@ def _validate_dist(dist_root: str | os.PathLike[str]) -> None:
         root / "_internal" / "raw" / "Cải tiến nhập dữ liệu chung vào file MPnew 10.07.2026.xlsx",
         root / "_internal" / "release.json",
         root / "_internal" / "update_sources.default.json",
+        # The variance chart and its Excel report need the drawing library.
+        root / "_internal" / "matplotlib" / "backends" / "backend_tkagg.pyc",
     ]
     missing = [str(path) for path in required if not path.is_file()]
     if missing:

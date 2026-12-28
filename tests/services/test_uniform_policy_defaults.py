@@ -78,6 +78,9 @@ def test_validate_dist_requires_uniform_policy_file(tmp_path):
     (internal / 'docs' / 'MP2027' / 'FORM.xlsx').touch()
     (internal / 'release.json').touch()
     (internal / 'update_sources.default.json').touch()
+    drawing = internal / 'matplotlib' / 'backends'
+    drawing.mkdir(parents=True)
+    (drawing / 'backend_tkagg.pyc').touch()
 
     with pytest.raises(RuntimeError, match='Cải tiến'):
         _validate_dist(dist_root)

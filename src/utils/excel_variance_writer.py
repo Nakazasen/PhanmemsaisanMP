@@ -1,4 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
+import logging
 import os
 from io import BytesIO
 import openpyxl
@@ -10,6 +11,8 @@ from typing import List
 from src.engine.variance_analyzer import VarianceReport
 from src.services.i18n import get_current_language, t
 from src.ui.variance_chart import build_variance_chart_rows, resolve_multilingual_font_path
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _localized_headers() -> list[str]:
@@ -95,9 +98,14 @@ def _add_variance_chart_image(ws, report: VarianceReport) -> None:
     if not chart_rows:
         return
 
-    from matplotlib.figure import Figure
-    from matplotlib.font_manager import FontProperties
-    from matplotlib.ticker import FuncFormatter
+    try:
+        from matplotlib.figure import Figure
+        from matplotlib.font_manager import FontProperties
+        from matplotlib.ticker import FuncFormatter
+    except ImportError:
+        # The figures matter more than the picture: still save the report.
+        LOGGER.warning("Drawing library missing; exporting the variance report without a chart", exc_info=True)
+        return
 
     display_rows = list(reversed(chart_rows))
     labels = [row.label for row in display_rows]

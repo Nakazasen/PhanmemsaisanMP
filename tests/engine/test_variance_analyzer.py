@@ -282,6 +282,22 @@ def test_export_variance_report(tmp_path):
     assert len(ws._images) == 1
 
 
+def test_export_still_saves_the_figures_without_the_drawing_library(tmp_path, monkeypatch):
+    import sys
+
+    import openpyxl
+    from src.utils.excel_variance_writer import export_variance_report
+
+    monkeypatch.setitem(sys.modules, "matplotlib.figure", None)
+    report = VarianceReport(context=_make_ctx())
+    report.lines.append(CostLineVariance(ACC_1, "Item A", 100, 110, 10, 10.0, VarianceStatus.INCREASE, True))
+    export_path = tmp_path / "export.xlsx"
+    export_variance_report(report, str(export_path))
+    worksheet = openpyxl.load_workbook(export_path).active
+    assert worksheet["A2"].value == ACC_1
+    assert len(worksheet._images) == 0
+
+
 def test_export_variance_report_uses_the_active_interface_language(tmp_path):
     from src.services.i18n import set_current_language, t
     from src.utils.excel_variance_writer import export_variance_report

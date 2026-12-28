@@ -3,6 +3,7 @@
 Gate 2C guard: verify that resolve_manual_headcount_source_dir correctly
 finds raw/ both in IDE (project root) and packaged (_MEIPASS) layouts.
 """
+import ast
 import os
 import sys
 from pathlib import Path
@@ -119,6 +120,19 @@ class TestSpecBundlesRawCSVs:
         spec = Path("MP2027_Portable.spec").read_text(encoding="utf-8")
         assert "'.db'" in spec
         assert "data_tree_without_runtime_state('raw', 'raw')" in spec
+
+    def test_portable_spec_does_not_exclude_what_it_requires(self):
+        """An excluded library silently broke the variance chart and report in the exe."""
+        tree = ast.parse(Path("MP2027_Portable.spec").read_text(encoding="utf-8"))
+        options = {
+            keyword.arg: ast.literal_eval(keyword.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Analysis"
+            for keyword in node.keywords
+            if keyword.arg in ("hiddenimports", "excludes")
+        }
+        assert "matplotlib.backends.backend_tkagg" in options["hiddenimports"]
+        assert not {name.split(".")[0] for name in options["hiddenimports"]} & set(options["excludes"])
 
 
 class TestPackagedRuntimeBootstrap:

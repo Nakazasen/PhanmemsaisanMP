@@ -84,7 +84,6 @@ a = Analysis(
         'botocore',
         'cv2',
         'llvmlite',
-        'matplotlib',
         'numba',
         'onnxruntime',
         'pyarrow',
