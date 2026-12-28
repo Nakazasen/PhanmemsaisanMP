@@ -23,6 +23,7 @@ from src.engine.column_s_normalizer import worksheet_row_has_cost
 from src.engine.source_order_output import CANONICAL_SOURCE_FILE_ORDER
 from src.engine.uniform_cup_rules import uniform_item_key_for_rule
 from src.utils import excel_helpers as helpers
+from src.utils.text_and_hash import cell_text as _norm
 
 ACCOUNT_COL = 2
 LOOKUP_NAME_COL = 3
@@ -173,10 +174,6 @@ def _resolved_source_row_groups(ws):
     return ((0, LEGACY_FACILITY_SOURCE_ROWS), *SOURCE_ROW_GROUPS[1:])
 
 LEGACY_FIXED_PLACEMENT_ROWS = (38, 42, 58, 59, 97, 98, 137)
-
-
-def _norm(value: object) -> str:
-    return "" if value is None else str(value).strip()
 
 
 def _business_row_present(ws, row: int) -> bool:

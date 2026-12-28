@@ -9,10 +9,10 @@
 
 | Metric | Count | Description |
 | :--- | :---: | :--- |
-| **Total Inventory Items** | **481** | All headings and entry models scanned across 38 project files |
+| **Total Inventory Items** | **483** | All headings and entry models scanned across 38 project files |
 | Covered (Confirmed Rules) | 194 | Official business rules mapped to RAG topics |
 | Reference with Caveat | 12 | Internal reference items with explicit confidence level |
-| Technical Excluded | 226 | Dev setup, code, tests, database schemas, playbooks |
+| Technical Excluded | 228 | Dev setup, code, tests, database schemas, playbooks |
 | Historical Excluded | 49 | Superseded specs, legacy documents |
 | Needs Owner Review | 0 | Unclassified headings (must be 0) |
 | **Searchable Items** | **206** | Items eligible for AI retrieval (`covered` + `reference_with_caveat`) |

@@ -1,7 +1,10 @@
 """User guide content and helper utilities for Vietnamese, Japanese, and English."""
 from __future__ import annotations
 
-from src.services.i18n import get_current_language
+import re
+import unicodedata
+
+from src.services.i18n import get_current_language, t
 
 USER_GUIDE_VI = """
 HƯỚNG DẪN SỬ DỤNG CHƯƠNG TRÌNH LẬP NGÂN SÁCH
@@ -241,6 +244,15 @@ CẬP NHẬT CHƯƠNG TRÌNH
 - Khi bấm "Cài bản cập nhật...", chương trình tự quét nguồn cập nhật đã cấu hình của công ty và chọn phiên bản mới nhất cao hơn phiên bản đang chạy. Người dùng không cần tự tìm hoặc chọn tệp `.mpupdate`.
 - Trước khi cài, chương trình hiển thị số phiên bản và nội dung thay đổi để người dùng xác nhận.
 - Gói vẫn phải vượt qua kiểm tra hash, schema và health-check. Sau khi thành công, phiên bản cũ tự đóng và phiên bản mới tự mở.
+
+ĐĂNG NHẬP TRỢ LÝ AI (C-AGENT)
+
+- Trang đăng nhập: https://kdtvn-ai.cmcts.vn/login
+- Tên đăng nhập là mã nhân viên của bạn, dạng tvn...
+- Lần đầu: mở trợ lý AI, bấm Đăng nhập, nhập tên và mật khẩu C-Agent. Chỉ cần làm một lần, các lần sau chương trình tự kết nối.
+- Quên mật khẩu: mở trang đăng nhập ở trên bằng trình duyệt vẫn dùng. Nếu trình duyệt đã lưu, ô mật khẩu tự điền; bấm hình con mắt để xem. Hoặc mở Cài đặt của trình duyệt, vào mục Mật khẩu, tìm kdtvn-ai.cmcts.vn.
+- Chưa từng đăng nhập: xem dòng số 4 trong cửa sổ đăng nhập, hoặc hỏi người quản trị phần mềm.
+- Không thử sai nhiều lần liên tiếp vì tài khoản có thể bị tạm khóa.
 """.strip()
 
 USER_GUIDE_JA = """
@@ -363,6 +375,15 @@ USER_GUIDE_JA = """
 - 会計年度2027は検収済みの基準データです。2028年度以降は同年度のソースデータ一式を準備してください。
 - 「DB更新」は人員・時間ソースのみを同期します。その他費用（施設、固定資産、IT、総務、誕生日、NNN等）は「計算実行」時に再読み込みされます。
 - `project.json` はパス設定ファイルであり、手入力データは年度別のSQLiteストアに安全に保持されます。
+
+AIアシスタント(C-Agent)へのログイン
+
+- ログインページ: https://kdtvn-ai.cmcts.vn/login
+- ユーザー名は社員番号(tvn...)です。
+- 初回: AIアシスタントを開いて「ログイン」を押し、C-Agentのユーザー名とパスワードを入力します。操作は一度だけで、次回からは自動で接続します。
+- パスワードを忘れた場合: 普段使うブラウザーで上のページを開きます。保存済みなら自動入力され、目のアイコンで確認できます。または、ブラウザーの設定の「パスワード」で kdtvn-ai.cmcts.vn を検索してください。
+- 一度もログインしたことがない場合: ログイン画面の手順4を確認するか、ソフトウェア管理者にお問い合わせください。
+- 続けて何度も間違えると、アカウントが一時的にロックされることがあります。
 """.strip()
 
 USER_GUIDE_EN = """
@@ -479,6 +500,15 @@ Click "Source Order Editor" to review detected source files, adjust execution se
 - Do not enter unconfirmed estimates; leave fields blank and add audit notes when figures are pending.
 - Thoroughly review warnings in the processing log before finalizing releases.
 - Open and inspect generated output workbooks before submitting to stakeholders.
+
+Signing in to the AI Assistant (C-Agent)
+
+- Sign-in page: https://kdtvn-ai.cmcts.vn/login
+- Your username is your employee ID, starting with tvn.
+- First time: open the AI assistant, click Sign in and enter your C-Agent username and password. You only do this once; the app reconnects by itself afterwards.
+- Forgot your password: open the page above in your usual browser. A saved password fills in by itself; click the eye icon to see it. Or open the browser settings, go to Passwords and search for kdtvn-ai.cmcts.vn.
+- Never signed in before: see step 4 in the sign-in window, or ask the software administrator.
+- Do not keep retrying a wrong password: the account may be locked temporarily.
 """.strip()
 
 
@@ -500,3 +530,27 @@ def get_user_guide_search_suggestions(lang: str | None = None) -> tuple[str, ...
     if code.startswith("en"):
         return ("update", "gender", "source", "rate", "result")
     return ("cập nhật", "Nam Nữ", "nguồn", "tỷ giá", "kết quả")
+
+
+def _normalize_guide_search(value: object) -> str:
+    text = unicodedata.normalize("NFKD", str(value or "").casefold())
+    return " ".join("".join(ch for ch in text if not unicodedata.combining(ch)).split())
+
+
+def filter_user_guide_text(text: str, query: str) -> tuple[str, int]:
+    """Return compact matching guide paragraphs using accent-insensitive terms."""
+    terms = _normalize_guide_search(query).split()
+    if not terms:
+        return text, 0
+    blocks = [block.strip() for block in re.split(r"\n\s*\n", text) if block.strip()]
+    matches = [
+        block for block in blocks
+        if all(term in _normalize_guide_search(block) for term in terms)
+    ]
+    if not matches:
+        examples = t("user_guide_search_examples")
+        return (
+            t("user_guide_search_not_found", examples=examples),
+            0,
+        )
+    return t("user_guide_search_results_header") + "\n\n" + "\n\n".join(matches), len(matches)

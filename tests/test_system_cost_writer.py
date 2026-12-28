@@ -5,12 +5,13 @@ from shutil import copy2
 from openpyxl import load_workbook
 from src.engine.system_cost_writer import apply_system_cost_to_workbook
 from src.utils import excel_helpers as helpers
+from tests.raw_samples import raw_sample
 
 pytestmark = pytest.mark.requires_raw_excel
 
 TEMPLATE=Path('FORM.xlsx')
 CC="1412000040"
-SYSTEM=[Path('raw/システム課金金額(Simulation)_FY2027_Apr.2026 ~ June.2026.xls'),Path('raw/システム課金金額(Simulation)_FY2027_July.2026 ~ Dec.2026(Change AMS & PLM price).xls'),Path('raw/システム課金金額(Simulation)_FY2027_Jan.2027 ~ March.2027(Change SAP price).xls')]
+SYSTEM=[raw_sample('システム課金金額(Simulation)_FY2027_Apr.2026 ~ June.2026.xls'),raw_sample('システム課金金額(Simulation)_FY2027_July.2026 ~ Dec.2026(Change AMS & PLM price).xls'),raw_sample('システム課金金額(Simulation)_FY2027_Jan.2027 ~ March.2027(Change SAP price).xls')]
 def test_system_cost_writer_writes_row_211(tmp_path):
  out=tmp_path/'out.xlsx'; copy2(TEMPLATE,out); apply_system_cost_to_workbook(out,SYSTEM,fiscal_year=2027,cost_center=CC)
  wb=load_workbook(out); ws=wb[helpers.find_hub_sheet_name(wb)]

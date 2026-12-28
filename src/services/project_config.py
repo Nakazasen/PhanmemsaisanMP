@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import json
 import os
 import shutil
@@ -10,6 +11,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+LOGGER = logging.getLogger(__name__)
 
 PROJECT_CONFIG_FILENAME = "project.json"
 LAUNCHER_CONFIG_FILENAME = "launcher.json"
@@ -255,7 +258,7 @@ class ProjectConfig:
                     try:
                         self.save()
                     except Exception:
-                        pass
+                        LOGGER.warning("Ignored error in ensure_fiscal_year", exc_info=True)
             return False
         uniform_default = ""
         if year == 2027:
@@ -362,7 +365,7 @@ class ProjectConfig:
                 try:
                     self.save()
                 except Exception:
-                    pass
+                    LOGGER.warning("Ignored error in fiscal_paths", exc_info=True)
         raw_legacy_starts = entry.get("manual_special_legacy_starts", {})
         if not isinstance(raw_legacy_starts, dict):
             raise ValueError(f"Mốc chi phí riêng cũ FY{year} phải là object")

@@ -15,6 +15,7 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
+from src.utils.text_and_hash import sha256_file
 
 
 MANIFEST_SCHEMA = 1
@@ -41,14 +42,6 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def sha256_file(path: str | os.PathLike[str]) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def validate_manifest(manifest: dict[str, Any], *, artifact_kind: str) -> None:

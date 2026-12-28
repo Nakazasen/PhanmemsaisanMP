@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from src.services.fiscal_run import RunPreflightReport, SourceIssue
+from tests.gui_source import read_gui_source
 
 
 def _source(path: str) -> str:
@@ -14,7 +15,7 @@ def _tree(path: str) -> ast.AST:
 
 
 def test_gui_runs_pipeline_out_of_process():
-    source = _source("src/universal_app.py")
+    source = read_gui_source()
     assert "subprocess.Popen" in source
     assert "scripts\", \"run_e2e.py" in source
     assert "run_universal_pipeline(" not in source

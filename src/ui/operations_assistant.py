@@ -9,6 +9,7 @@ Cung cấp OperationsAssistantDialog:
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 import queue
@@ -18,10 +19,17 @@ import tkinter as tk
 from tkinter import ttk
 import unicodedata
 import uuid
+import webbrowser
 from typing import Any
 
 from urllib.parse import urlparse
 
+from src.services.cagent_login_guide import (
+    CAGENT_LOGIN_PAGE_URL,
+    build_login_steps,
+    load_company_login_hint,
+    suggest_employee_id,
+)
 from src.services.cagent_session import (
     CAgentSessionGateway,
     DEFAULT_CAGENT_BASE_URL,
@@ -38,6 +46,9 @@ from src.services.operations_gemini_web import request_gemini_web_business_guida
 from src.services.operations_case_service import EvidenceReference, OperationalCase
 from src.services.project_config import read_ai_provider, remember_ai_provider
 from src.ui.fiscal_year_update_dialog import FiscalYearKnowledgeUpdateDialog
+
+LOGGER = logging.getLogger(__name__)
+LOGIN_TEXT_WIDTH = 440
 
 
 _STATUS_TRANSLATION_KEYS = {
@@ -81,7 +92,7 @@ def apply_modern_window_style(window: Any) -> None:
         pywinstyles.change_header_color(window, color="#F1F5F9")
         pywinstyles.change_title_color(window, color="#1E293B")
     except Exception:
-        pass
+        LOGGER.debug("Ignored error in apply_modern_window_style", exc_info=True)
 
 
 def _localized_run_status(status: str, language: str) -> str:
@@ -837,7 +848,7 @@ class OperationsBusinessChatDialog:
               self.window.update_idletasks()
               self.message_canvas.yview_moveto(1.0)
             except Exception:
-              pass
+              LOGGER.debug("Ignored error in apply_diagnosis", exc_info=True)
 
           if sync:
             apply_diagnosis()
@@ -846,7 +857,7 @@ class OperationsBusinessChatDialog:
               if self.is_alive():
                 self.window.after(0, apply_diagnosis)
             except Exception:
-              pass
+              LOGGER.debug("Ignored error in worker", exc_info=True)
 
         if sync:
           worker()
@@ -884,7 +895,7 @@ class OperationsBusinessChatDialog:
             try:
                 callback()
             except Exception:
-                pass
+                LOGGER.warning("Ignored error in _drain_ui_queue", exc_info=True)
         if self.is_alive():
             try:
                 self._ui_poll_timer_id = self.window.after(25, self._drain_ui_queue)
@@ -899,7 +910,7 @@ class OperationsBusinessChatDialog:
                 try:
                     self.window.after_cancel(timer_id)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _cleanup_auth_resources", exc_info=True)
         login_win = getattr(self, "_login_dialog", None)
         self._login_dialog = None
         if login_win is not None:
@@ -907,7 +918,7 @@ class OperationsBusinessChatDialog:
                 if login_win.winfo_exists():
                     login_win.destroy()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _cleanup_auth_resources", exc_info=True)
 
     def _on_window_destroy(self, event: Any) -> None:
         if getattr(event, "widget", None) is not self.window:
@@ -931,7 +942,7 @@ class OperationsBusinessChatDialog:
             self.window.update_idletasks()
             self.message_canvas.yview_moveto(1.0)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in scroll_to_bottom", exc_info=True)
 
     def _build(self) -> None:
         import tkinter as tk
@@ -1167,7 +1178,7 @@ class OperationsBusinessChatDialog:
                     if abs(current - wrap) >= 2:
                         label.configure(wraplength=wrap)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _on_canvas_configure", exc_info=True)
             self._message_labels = alive
 
         self.message_canvas.bind("<Configure>", _on_canvas_configure)
@@ -1251,7 +1262,7 @@ class OperationsBusinessChatDialog:
                     if btn.winfo_exists() and abs(int(float(btn.cget("wraplength") or 0)) - chip_wrap) >= 2:
                         btn.configure(wraplength=chip_wrap)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _update_chip_wrap", exc_info=True)
 
         starter_row.bind("<Configure>", _update_chip_wrap, add="+")
 
@@ -1428,7 +1439,7 @@ class OperationsBusinessChatDialog:
                 self._set_attached_image(img)
                 return "break"
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _handle_paste", exc_info=True)
         return None
 
     def _set_attached_image(self, img: Any) -> None:
@@ -1453,7 +1464,7 @@ class OperationsBusinessChatDialog:
         try:
             self.image_preview_bar.pack_forget()
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _remove_attached_image", exc_info=True)
 
     def _copy_message_text(self, text_widget: Any, button: Any) -> None:
         try:
@@ -1465,7 +1476,7 @@ class OperationsBusinessChatDialog:
             button.configure(text=copied_text, fg="#16a34a")
             self.window.after(1800, lambda: button.winfo_exists() and button.configure(text=orig_text, fg="#64748b"))
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _copy_message_text", exc_info=True)
 
     def _on_input_focus_in(self, _event: Any = None) -> None:
         pass
@@ -1478,7 +1489,7 @@ class OperationsBusinessChatDialog:
             self.question.select_range(0, tk.END)
             self.question.icursor(tk.END)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _select_all_text", exc_info=True)
         return "break"
 
     def _compute_bubble_wraplength(self, canvas_width: int | None = None) -> int:
@@ -1546,7 +1557,7 @@ class OperationsBusinessChatDialog:
                 img_lbl.image = user_photo
                 img_lbl.pack(anchor="w", padx=14, pady=(2, 4))
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _add_message", exc_info=True)
 
         text_widget = tk.Label(
             bubble,
@@ -1571,7 +1582,7 @@ class OperationsBusinessChatDialog:
             self.window.update_idletasks()
             self.message_canvas.yview_moveto(1.0)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _add_message", exc_info=True)
         return text_widget
 
     def _should_auto_network_probe(self) -> bool:
@@ -1585,7 +1596,7 @@ class OperationsBusinessChatDialog:
             try:
                 callback()
             except Exception:
-                pass
+                LOGGER.warning("Ignored error in _notify_cagent_auth_changed", exc_info=True)
 
     def _set_offline_banner_visible(self, visible: bool) -> None:
         self._auth_offline_mode = bool(visible)
@@ -1598,7 +1609,7 @@ class OperationsBusinessChatDialog:
             else:
                 self.offline_auth_banner.pack_forget()
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _set_offline_banner_visible", exc_info=True)
 
     def _sync_provider_ui(self) -> None:
         if not self.is_alive():
@@ -1618,7 +1629,7 @@ class OperationsBusinessChatDialog:
                 if hasattr(self, "gemini_disclosure_label") and not self.gemini_disclosure_label.winfo_manager():
                     self.gemini_disclosure_label.pack(side="left", fill="x", expand=True)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _sync_provider_ui", exc_info=True)
 
     @staticmethod
     def _set_auth_button_state(button: Any, enabled: bool) -> None:
@@ -1645,7 +1656,7 @@ class OperationsBusinessChatDialog:
             try:
                 wrapper.configure(bg=border_color)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _set_auth_button_state", exc_info=True)
 
     @staticmethod
     def _status_has_saved_session(status: dict[str, Any]) -> bool:
@@ -1709,7 +1720,7 @@ class OperationsBusinessChatDialog:
             try:
                 self.window.after_cancel(self._refresh_timer_id)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _schedule_proactive_refresh", exc_info=True)
             self._refresh_timer_id = None
         status = self.cagent_gateway.get_status()
         if not status.get("has_refresh_token"):
@@ -1775,7 +1786,7 @@ class OperationsBusinessChatDialog:
             try:
                 self.window.after_cancel(timer_id)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _cancel_refresh_timer", exc_info=True)
 
     def _trigger_background_refresh(self, *, manual: bool = False) -> None:
         if not self.is_alive() or self._refresh_in_progress:
@@ -1824,7 +1835,7 @@ class OperationsBusinessChatDialog:
                                 lambda: self._trigger_background_refresh(manual=False),
                             )
                         except Exception:
-                            pass
+                            LOGGER.debug("Ignored error in finish", exc_info=True)
                 elif manual and status.get("state") != "logged_out":
                     self.open_cagent_login_dialog()
                 self._notify_cagent_auth_changed()
@@ -1889,11 +1900,12 @@ class OperationsBusinessChatDialog:
             fg="#475569",
             font=("Segoe UI", 9),
             justify="left",
-            wraplength=340,
+            wraplength=LOGIN_TEXT_WIDTH,
             anchor="w",
         ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 10))
 
-        local_user = str(self.cagent_gateway.get_status().get("username") or "")
+        # Prefill the employee ID so most users only have to type a password.
+        local_user = str(self.cagent_gateway.get_status().get("username") or "") or suggest_employee_id()
         user_var = tk.StringVar(master=login_win, value=local_user)
         pwd_var = tk.StringVar(master=login_win, value="")
         err_var = tk.StringVar(master=login_win, value="")
@@ -1918,21 +1930,42 @@ class OperationsBusinessChatDialog:
         pwd_entry = ttk.Entry(frame, textvariable=pwd_var, show="*", width=30)
         pwd_entry.grid(row=3, column=1, sticky="ew", pady=4)
 
+        show_pwd_var = tk.BooleanVar(master=login_win, value=False)
+        ttk.Checkbutton(
+            frame,
+            text=translate_for_language("cagent_login_show_password", self.language),
+            variable=show_pwd_var,
+            command=lambda: pwd_entry.configure(show="" if show_pwd_var.get() else "*"),
+        ).grid(row=4, column=1, sticky="w")
+
         err_lbl = tk.Label(
             frame,
             textvariable=err_var,
             bg="#ffffff",
             fg="#dc2626",
-            font=("Segoe UI", 8),
+            font=("Segoe UI", 9),
             justify="left",
-            wraplength=340,
+            wraplength=LOGIN_TEXT_WIDTH,
             anchor="w",
         )
-        err_lbl.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(4, 6))
+        err_lbl.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 6))
+
+        def fit_window() -> None:
+            """Resize to the current text so the page address is never cut off."""
+            place_window_in_work_area(
+                login_win,
+                LOGIN_TEXT_WIDTH + 40,
+                235,
+                parent=self.window,
+                min_width=360,
+                min_height=210,
+                fit_content=True,
+            )
 
         login_win._on_complete = on_complete  # type: ignore[attr-defined]
         btn_bar = tk.Frame(frame, bg="#ffffff")
-        btn_bar.grid(row=5, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        btn_bar.grid(row=6, column=0, columnspan=2, sticky="e", pady=(4, 0))
+        steps_var = self._build_login_help(frame, login_win, err_var, row=7)
         completed = {"done": False, "busy": False}
 
         def _finish(success: bool) -> None:
@@ -1946,7 +1979,7 @@ class OperationsBusinessChatDialog:
                 if login_win.winfo_exists():
                     login_win.destroy()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _finish", exc_info=True)
             if success and self.is_alive():
                 self._auth_epoch += 1
                 self._set_offline_banner_visible(False)
@@ -2017,7 +2050,7 @@ class OperationsBusinessChatDialog:
                     if ok:
                         _finish(True)
                         return
-                    err_var.set(msg)
+                    err_var.set(f"{msg}\n{translate_for_language('cagent_login_help_attempts', self.language)}")
                     pwd_var.set("")
                     submit_btn.configure(
                         state="normal",
@@ -2025,6 +2058,7 @@ class OperationsBusinessChatDialog:
                     )
                     user_entry.configure(state="normal")
                     pwd_entry.configure(state="normal")
+                    fit_window()
                     pwd_entry.focus_set()
 
                 self._enqueue_ui(apply_result)
@@ -2037,25 +2071,88 @@ class OperationsBusinessChatDialog:
         login_win.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
         login_win.bind("<Destroy>", lambda e: e.widget is login_win and _finish(False), add="+")
         login_win._subtitle_var = subtitle_var  # type: ignore[attr-defined]
+        login_win._steps_var = steps_var  # type: ignore[attr-defined]
+        login_win._err_var = err_var  # type: ignore[attr-defined]
         login_win._user_var = user_var  # type: ignore[attr-defined]
         login_win._pwd_var = pwd_var  # type: ignore[attr-defined]
         login_win._submit = _submit  # type: ignore[attr-defined]
         login_win._cancel = lambda: _finish(False)  # type: ignore[attr-defined]
-        place_window_in_work_area(
-            login_win,
-            400,
-            235,
-            parent=self.window,
-            min_width=360,
-            min_height=210,
-            fit_content=True,
-        )
+        login_win._fit = fit_window  # type: ignore[attr-defined]
+        fit_window()
         login_win.lift()
         login_win.focus_force()
         (pwd_entry if local_user else user_entry).focus_set()
         return login_win
 
-    def _render_offline_fallback(self, question: str, *, case_diagnosis: str = "", intent: str = "business") -> None:
+    def _build_login_help(self, frame: Any, login_win: Any, err_var: Any, *, row: int) -> Any:
+        """Add the step-by-step help box and return the variable holding its text."""
+        box = tk.Frame(frame, bg="#f1f5f9", padx=12, pady=10)
+        box.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        tk.Label(
+            box,
+            text=translate_for_language("cagent_login_help_title", self.language),
+            bg="#f1f5f9",
+            fg="#0f172a",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        ).pack(fill="x")
+        steps_var = tk.StringVar(master=login_win, value=build_login_steps(self.language))
+        tk.Label(
+            box,
+            textvariable=steps_var,
+            bg="#f1f5f9",
+            fg="#334155",
+            font=("Segoe UI", 9),
+            justify="left",
+            wraplength=LOGIN_TEXT_WIDTH - 24,
+            anchor="w",
+        ).pack(fill="x", pady=(4, 8))
+
+        def open_page() -> None:
+            try:
+                opened = webbrowser.open(CAGENT_LOGIN_PAGE_URL)
+            except Exception as exc:
+                LOGGER.warning("Unable to open the C-Agent login page: %s", type(exc).__name__)
+                opened = False
+            if not opened:
+                err_var.set(
+                    translate_for_language(
+                        "cagent_login_open_page_failed", self.language, url=CAGENT_LOGIN_PAGE_URL
+                    )
+                )
+
+        ttk.Button(
+            box,
+            text=translate_for_language("cagent_login_open_page", self.language),
+            command=open_page,
+        ).pack(anchor="w")
+        # Read-only entry so the address can still be selected and copied.
+        link = ttk.Entry(box)
+        link.insert(0, CAGENT_LOGIN_PAGE_URL)
+        link.configure(state="readonly")
+        link.pack(fill="x", pady=(6, 0))
+        login_win._open_login_page = open_page  # type: ignore[attr-defined]
+
+        def load_hint() -> None:
+            hint = load_company_login_hint(self.language)
+            if not hint:
+                return
+
+            def show_hint() -> None:
+                if login_win.winfo_exists():
+                    steps_var.set(build_login_steps(self.language, hint))
+                    login_win._fit()
+
+            self._enqueue_ui(show_hint)
+
+        threading.Thread(target=load_hint, daemon=True).start()
+        return steps_var
+
+    def _render_offline_fallback(
+        self, question: str, *, case_diagnosis: str = "", intent: str = "business", reason: str = ""
+    ) -> None:
+        # Say why the AI did not answer; the text below comes from local documents.
+        self.status.configure(text=reason)
         if case_diagnosis:
             self.answer.configure(text=case_diagnosis)
             self.conversation_history.append({"role": "assistant", "content": case_diagnosis})
@@ -2375,7 +2472,8 @@ class OperationsBusinessChatDialog:
                 has_session=self._status_has_saved_session(status),
             )
 
-        self._render_offline_fallback(question, case_diagnosis=case_diagnosis, intent=intent)
+        reason = result.limitation if result.status in ("failed", "timed_out") else ""
+        self._render_offline_fallback(question, case_diagnosis=case_diagnosis, intent=intent, reason=reason)
 
     def _open_fy_knowledge_update(self) -> None:
         """Mở hộp thoại cập nhật kiến thức AI theo năm tài chính."""
@@ -2525,7 +2623,7 @@ class OperationsAssistantDialog:
                 self.window.after(80, self.ask_gemini_web)
                 return
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _start_initial_ai_request", exc_info=True)
         self.ask_gemini_web()
 
     @classmethod
@@ -2594,22 +2692,22 @@ class OperationsAssistantDialog:
             try:
                 self.window.deiconify()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in focus", exc_info=True)
         if hasattr(self.window, "lift"):
             try:
                 self.window.lift()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in focus", exc_info=True)
         if hasattr(self.window, "focus_force"):
             try:
                 self.window.focus_force()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in focus", exc_info=True)
         elif hasattr(self.window, "focus"):
             try:
                 self.window.focus()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in focus", exc_info=True)
 
     def ask_cagent(self) -> None:
         """Kích hoạt yêu cầu tư vấn AI nội bộ C-AGENT một cách bất đồng bộ."""
@@ -2650,7 +2748,7 @@ class OperationsAssistantDialog:
                 self.window.after(0, lambda: self._apply_cagent_result(result))
                 return
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _dispatch_ui_update", exc_info=True)
         self._apply_cagent_result(result)
 
     def _apply_cagent_result(self, result: CagentGuidanceResult) -> None:
@@ -2681,7 +2779,7 @@ class OperationsAssistantDialog:
                 try:
                     self._ask_ai_btn_widget.configure(text=self.ask_gemini_btn_text)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _apply_cagent_result", exc_info=True)
                 self._ask_ai_btn_widget.pack(anchor="w", pady=(8, 0))
 
     def _update_ai_status(self, message: str) -> None:
@@ -2691,7 +2789,7 @@ class OperationsAssistantDialog:
                 try:
                     self._ai_status_widget.config(text=message)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _update_ai_status", exc_info=True)
             elif hasattr(self._ai_status_widget, "text"):
                 self._ai_status_widget.text = message
 
@@ -2702,7 +2800,7 @@ class OperationsAssistantDialog:
                 try:
                     self._ai_result_widget.config(text=message)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _update_ai_result", exc_info=True)
             elif hasattr(self._ai_result_widget, "text"):
                 self._ai_result_widget.text = message
         self._update_ai_status("")
@@ -2721,12 +2819,12 @@ class OperationsAssistantDialog:
             try:
                 self.window.protocol("WM_DELETE_WINDOW", self.close)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _build_with_custom_factory", exc_info=True)
         if hasattr(self.window, "bind"):
             try:
                 self.window.bind("<Destroy>", self._on_window_destroyed)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _build_with_custom_factory", exc_info=True)
 
         notice_widget = factory.create_label(
             self.window,
@@ -2981,7 +3079,7 @@ class OperationsAssistantDialog:
                 padding=(16, 9),
             )
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _build_with_tkinter", exc_info=True)
         self._ask_ai_btn_widget = ttk.Button(
             btn_row,
             text=f"✨  {self.ask_ai_btn_text}",
@@ -3194,7 +3292,7 @@ class OperationsAssistantDialog:
             try:
                 window.destroy()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in close", exc_info=True)
 
     def _on_window_destroyed(self, event: Any) -> None:
         """Drop the singleton registration when a window is destroyed externally."""

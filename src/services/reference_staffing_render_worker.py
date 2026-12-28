@@ -6,6 +6,7 @@ danh mục và công bố. Tiến trình phụ này chỉ quản lý vòng đờ
 
 from __future__ import annotations
 
+import logging
 import argparse
 import json
 import os
@@ -17,6 +18,8 @@ from src.services.reference_staffing_extractor import (
     ExtractedDepartment,
     _CompanyFormRenderer,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 
@@ -120,7 +123,7 @@ def run_worker(request_path: Path, response_path: Path, status_path: Path) -> in
             )
             _write_status(status_path, state="failed", completed_files=completed)
         except Exception:
-            pass
+            LOGGER.warning("Ignored error in run_worker", exc_info=True)
         return 1
 
 

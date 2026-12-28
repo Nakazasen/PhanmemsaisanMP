@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import unicodedata
 from collections import defaultdict
 from urllib.parse import quote
 
@@ -17,6 +16,7 @@ import pandas as pd
 from src.utils.excel_helpers import extract_cc_code, safe_float
 from src.utils.fiscal_periods import map_system_source_periods
 from src.utils.source_manifest import resolve_manifest_files
+from src.utils.text_and_hash import normalize_match_text as _normalize_text
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
@@ -30,13 +30,6 @@ COMPONENT_SHEETS = {
     "vps": ("vps",),
     "ams": ("ams",),
 }
-
-
-def _normalize_text(value: object) -> str:
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = text.replace("\n", " ").replace("\u3000", " ").strip().lower()
-    return " ".join(text.split())
 
 
 def _metadata_parts(

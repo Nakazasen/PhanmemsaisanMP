@@ -2,6 +2,7 @@
 
 Cung cấp các hàm hỗ trợ đọc và chuẩn hóa sổ làm việc tài chính.
 """
+import logging
 import pandas as pd
 import openpyxl
 from openpyxl.utils import get_column_letter
@@ -16,6 +17,8 @@ from src.utils.fiscal_periods import fiscal_month_order, fiscal_periods
 from datetime import datetime
 from typing import Optional, Any
 from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
 
 # The FORM hub name is resolved only by the approved layout registry.
 HUB_SHEET_CANDIDATES: tuple[str, ...] = ()
@@ -448,7 +451,7 @@ def normalize_cc_code(val: Any) -> Optional[str]:
             if number >= 1000:
                 return str(number)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in normalize_cc_code", exc_info=True)
 
     s = str(val).strip()
     if not s:

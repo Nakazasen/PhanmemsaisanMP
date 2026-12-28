@@ -7,7 +7,6 @@ nhân sự theo tháng của từng trung tâm chi phí vào ``fact_monthly_head
 import os
 import re
 import sqlite3
-import unicodedata
 from collections import defaultdict
 from typing import Any
 
@@ -17,6 +16,7 @@ import pandas as pd
 from src.engine.account_resolver import resolve_account_code_for_source
 from src.utils.excel_helpers import get_fy_months, normalize_cc_code, safe_float
 from src.utils.source_manifest import resolve_manifest_file
+from src.utils.text_and_hash import normalize_match_text as _normalize_text
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
@@ -27,13 +27,6 @@ HEADCOUNT_KEYWORDS = ("人員数", "so nguoi", "headcount", "staff", "worker", "
 STAFF_CATEGORY_KEYWORDS = ("indirect", "gian tiep", "staff", "nhan vien", "dinh phi")
 WORKER_CATEGORY_KEYWORDS = ("direct", "truc tiep", "worker", "cong nhan", "bien phi", "g7")
 EXCLUDE_HEADCOUNT_ROW_KEYWORDS = ("vnd", "tiền", "tien", "alloc", "rate", "ratio", "đơn giá", "don gia")
-
-
-def _normalize_text(value: Any) -> str:
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    text = text.replace("\n", " ").replace("\u3000", " ").strip().lower()
-    return " ".join(text.split())
 
 
 def _worksheet_looks_like_ga_main(worksheet, fiscal_year: int) -> bool:

@@ -467,7 +467,8 @@ HEADING_RULES: Dict[str, Dict[str, Tuple[str, Optional[str], str]]] = {
 
 
 def compute_sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # LF-normalized so the inventory does not depend on Git's line-ending setting.
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def extract_headings(file_path: Path) -> List[str]:

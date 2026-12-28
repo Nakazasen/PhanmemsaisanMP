@@ -31,6 +31,7 @@ class FormulaEvaluatorTests(unittest.TestCase):
         with self.assertRaises(ValueError): evaluate_cell(ws,"A1")
 
 
+@unittest.skipUnless(REFERENCE.is_dir() and OFFICIAL.is_dir(), "Thiếu bộ tệp mẫu nội bộ FY2027")
 class ReferenceExtractionTests(unittest.TestCase):
     def test_real_65_file_extraction_is_complete_and_traceable(self):
         with tempfile.TemporaryDirectory() as tmp:

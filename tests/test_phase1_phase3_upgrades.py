@@ -443,6 +443,15 @@ def test_partial_fy_never_creates_stray_key_and_valid_fy_change_debounces_and_cl
         root.destroy()
 
 
+def _wait_until(root, condition, timeout: float = 5.0) -> None:
+    """Pump Tk until Windows has delivered the resize events behind ``condition``."""
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        root.update_idletasks()
+        root.update()
+        time.sleep(0.02)
+
+
 def test_main_window_phase3_layout_badge_workflow_and_busy_locks(tmp_path: Path, monkeypatch):
     prev_lang = get_current_language()
     shared_root = tmp_path / "lan" / "shared_policy"
@@ -484,6 +493,12 @@ def test_main_window_phase3_layout_badge_workflow_and_busy_locks(tmp_path: Path,
             app._refresh_localized_ui()
             root.update_idletasks()
             root.update()
+            _wait_until(
+                root,
+                lambda: root.winfo_width() == 1200
+                and not app.horizontal_scrollbar.winfo_manager()
+                and not app.vertical_scrollbar.winfo_manager(),
+            )
             canvas_top = app.content_canvas.winfo_rooty()
             canvas_bottom = canvas_top + app.content_canvas.winfo_height()
             canvas_right = app.content_canvas.winfo_rootx() + app.content_canvas.winfo_width()
@@ -503,6 +518,7 @@ def test_main_window_phase3_layout_badge_workflow_and_busy_locks(tmp_path: Path,
         root.geometry("800x480+10+10")
         root.update_idletasks()
         root.update()
+        _wait_until(root, lambda: app.vertical_scrollbar.winfo_manager() == "grid")
         assert app.vertical_scrollbar.winfo_manager() == "grid"
         cw_id = app.content_canvas.find_all()[0]
         container = app.content_canvas.nametowidget(app.content_canvas.itemcget(cw_id, "window"))
@@ -512,21 +528,37 @@ def test_main_window_phase3_layout_badge_workflow_and_busy_locks(tmp_path: Path,
         root.geometry("950x650+10+10")
         root.update_idletasks()
         root.update()
-        cozy_w = container.winfo_reqwidth() + (root.winfo_width() - content_shell.winfo_width()) + 6
-        cozy_h = container.winfo_reqheight() + (root.winfo_height() - content_shell.winfo_height()) + 6
-        root.geometry(f"{cozy_w}x{cozy_h}+10+10")
-        root.update_idletasks()
-        root.update()
+        _wait_until(root, lambda: root.winfo_width() == 950 and root.winfo_height() == 650)
+        # Label wrapping makes the required height depend on the width, so measure again
+        # after resizing. A latched scrollbar still fails: the size below always fits.
+        for _attempt in range(4):
+            cozy_w = container.winfo_reqwidth() + (root.winfo_width() - content_shell.winfo_width()) + 6
+            cozy_h = container.winfo_reqheight() + (root.winfo_height() - content_shell.winfo_height()) + 6
+            root.geometry(f"{cozy_w}x{cozy_h}+10+10")
+            root.update_idletasks()
+            root.update()
+            _wait_until(
+                root,
+                lambda: not app.vertical_scrollbar.winfo_manager() and not app.horizontal_scrollbar.winfo_manager(),
+                timeout=1.5,
+            )
+            if not app.vertical_scrollbar.winfo_manager() and not app.horizontal_scrollbar.winfo_manager():
+                break
         assert app.vertical_scrollbar.winfo_manager() == ""
         assert app.horizontal_scrollbar.winfo_manager() == ""
         root.geometry(f"{cozy_w}x{cozy_h - 14}+10+10")
         root.update_idletasks()
         root.update()
+        _wait_until(root, lambda: app.vertical_scrollbar.winfo_manager() == "grid")
         assert app.vertical_scrollbar.winfo_manager() == "grid"
         assert app.horizontal_scrollbar.winfo_manager() == "grid"
         root.geometry(f"{cozy_w}x{cozy_h}+10+10")
         root.update_idletasks()
         root.update()
+        _wait_until(
+            root,
+            lambda: not app.vertical_scrollbar.winfo_manager() and not app.horizontal_scrollbar.winfo_manager(),
+        )
         assert app.vertical_scrollbar.winfo_manager() == ""
         assert app.horizontal_scrollbar.winfo_manager() == ""
         # Completed preflight must keep start_btn disabled while a pipeline run is busy.

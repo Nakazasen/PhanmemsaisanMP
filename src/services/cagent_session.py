@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import hashlib
 import http.client
 import json
 import logging
@@ -42,6 +44,8 @@ _REFRESH_LOCK = threading.RLock()
 _STATE_LOCK = threading.Lock()
 _LAST_REFRESH_ERROR_KIND_BY_FILE: dict[str, str] = {}
 _SESSION_GENERATION_BY_FILE: dict[str, int] = {}
+# Digest of the last refresh token the server rejected, per session file.
+_REJECTED_REFRESH_DIGEST_BY_FILE: dict[str, str] = {}
 _LIVENESS_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
@@ -80,6 +84,63 @@ def _set_refresh_error_kind(session_file: Path | str | None, kind: str) -> None:
             _LAST_REFRESH_ERROR_KIND_BY_FILE[key] = kind
         else:
             _LAST_REFRESH_ERROR_KIND_BY_FILE.pop(key, None)
+            _REJECTED_REFRESH_DIGEST_BY_FILE.pop(key, None)
+
+
+def _refresh_token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _remember_rejected_refresh_token(session_file: Path | str | None, token: str) -> None:
+    with _STATE_LOCK:
+        _REJECTED_REFRESH_DIGEST_BY_FILE[_session_key(session_file)] = _refresh_token_digest(token)
+
+
+def _is_rejected_refresh_token(session_file: Path | str | None, token: str) -> bool:
+    with _STATE_LOCK:
+        known = _REJECTED_REFRESH_DIGEST_BY_FILE.get(_session_key(session_file))
+    return known is not None and known == _refresh_token_digest(token)
+
+
+@contextmanager
+def _cross_process_refresh_lock(session_file: Path | str | None, timeout_seconds: float):
+    """Serialize refreshes between app windows: the server rotates the refresh token on use."""
+    if sys.platform != "win32":
+        yield
+        return
+    import msvcrt
+
+    target = _resolve_session_file(session_file)
+    lock_path = target.with_name(f"{target.name}.refresh.lock")
+    handle = None
+    locked = False
+    try:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(lock_path, "a+b")
+            deadline = time.monotonic() + max(0.2, float(timeout_seconds))
+            while not locked:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        LOGGER.warning("Timed out waiting for another window to refresh the C-Agent session.")
+                        break
+                    time.sleep(0.05)
+        except OSError as exc:
+            LOGGER.warning("C-Agent refresh lock unavailable: %s", type(exc).__name__)
+        yield
+    finally:
+        if handle is not None:
+            if locked:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError as exc:
+                    LOGGER.debug("C-Agent refresh unlock failed: %s", type(exc).__name__)
+            handle.close()
 
 
 def _get_refresh_error_kind(session_file: Path | str | None) -> str:
@@ -510,7 +571,7 @@ def login_cagent(
                     msg = f"{msg} (Còn {attempts} lần thử)"
                 return False, mask_secrets(msg, secrets)[:MAX_ERROR_EXCERPT_CHARS]
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in login_cagent", exc_info=True)
         return False, f"Đăng nhập thất bại (HTTP {err.code})."
     except URLError as err:
         reason = mask_secrets(str(getattr(err, "reason", err)), secrets)[:MAX_ERROR_EXCERPT_CHARS]
@@ -561,8 +622,10 @@ def refresh_cagent_token(
     force: bool = False,
     failed_access_token: str = "",
 ) -> tuple[bool, str]:
-    """Refresh the stored access token under a single-flight re-entrant lock."""
-    with _REFRESH_LOCK:
+    """Refresh the stored access token, single-flight across threads and app windows."""
+    lock_timeout = min(10.0, max(1.0, float(timeout_seconds)))
+    entry_session = load_session(session_file=session_file)
+    with _REFRESH_LOCK, _cross_process_refresh_lock(session_file, lock_timeout):
         start_generation = _get_session_generation(session_file)
         session = load_session(session_file=session_file)
         if not session:
@@ -571,6 +634,9 @@ def refresh_cagent_token(
         if not session.refresh_token:
             _set_refresh_error_kind(session_file, "auth_rejected")
             return False, "Phiên C-Agent không có refresh token. Vui lòng đăng nhập lại."
+        if _is_rejected_refresh_token(session_file, session.refresh_token):
+            _set_refresh_error_kind(session_file, "auth_rejected")
+            return False, "Phiên C-Agent đã hết hạn. Vui lòng đăng nhập lại."
 
         now = time.time()
         exp = effective_expires_at(session.access_token, session.expires_at)
@@ -584,6 +650,14 @@ def refresh_cagent_token(
             and session.access_token != failed_access_token
             and (exp == 0.0 or exp > now)
         ):
+            _set_refresh_error_kind(session_file, "")
+            return True, "Phiên đăng nhập đã được làm mới."
+        if (
+            entry_session is not None
+            and session.refresh_token != entry_session.refresh_token
+            and (exp == 0.0 or exp > (now + MARGIN_SECONDS_BEFORE_REFRESH))
+        ):
+            # Another window renewed the session while this call waited for the lock.
             _set_refresh_error_kind(session_file, "")
             return True, "Phiên đăng nhập đã được làm mới."
 
@@ -614,6 +688,8 @@ def refresh_cagent_token(
                     excerpt = _read_http_error_excerpt(retry_err, secrets=secrets)
                     err_kind = "auth_rejected" if retry_err.code in (401, 403) else "transient_error"
                     _set_refresh_error_kind(session_file, err_kind)
+                    if err_kind == "auth_rejected":
+                        _remember_rejected_refresh_token(session_file, session.refresh_token)
                     LOGGER.warning("C-Agent token refresh retry failed HTTP %s (%s)", retry_err.code, excerpt or "no_body")
                     return False, f"Không thể làm mới phiên (HTTP {retry_err.code}). Vui lòng đăng nhập lại."
                 except Exception as retry_exc:
@@ -625,6 +701,8 @@ def refresh_cagent_token(
                 excerpt = _read_http_error_excerpt(err, secrets=secrets)
                 err_kind = "auth_rejected" if err.code in (401, 403) else "transient_error"
                 _set_refresh_error_kind(session_file, err_kind)
+                if err_kind == "auth_rejected":
+                    _remember_rejected_refresh_token(session_file, session.refresh_token)
                 LOGGER.warning("C-Agent token refresh failed HTTP %s (%s)", err.code, excerpt or "no_body")
                 return False, f"Không thể làm mới phiên (HTTP {err.code}). Vui lòng đăng nhập lại."
         except Exception as exc:

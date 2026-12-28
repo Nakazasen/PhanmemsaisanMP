@@ -13,7 +13,6 @@ import re
 import shutil
 import sqlite3
 from typing import Optional
-import unicodedata
 
 import openpyxl
 from openpyxl.utils import get_column_letter
@@ -30,6 +29,7 @@ from src.services.workbook_export_service import WorkbookExportRequest, Workbook
 from src.services.headcount_source_policy import HeadcountSourceError, load_canonical_headcount
 from src.utils import excel_helpers as helpers
 from src.utils.fiscal_periods import fiscal_baseline_period
+from src.utils.text_and_hash import normalize_match_text
 
 
 VISIBLE_MONTH_START_COL = 6   # F
@@ -171,10 +171,7 @@ class HubBuilder:
         return get_default_output_group_specs()
 
     def _normalize_text(self, value: object) -> str:
-        text = unicodedata.normalize("NFKD", str(value or ""))
-        text = "".join(ch for ch in text if not unicodedata.combining(ch))
-        text = text.replace("\n", " ").replace("\u3000", " ").strip().lower()
-        return " ".join(text.split())
+        return normalize_match_text(value)
 
     def _normalize_visible_fiscal_year_labels(self, workbook) -> int:
         """Replace template FY labels in visible header rows with the selected FY."""

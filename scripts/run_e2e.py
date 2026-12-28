@@ -1978,6 +1978,9 @@ def main(argv=None):
         defer_publication=args.defer_publication,
         simulate_baseline_t3_from_t4=args.simulate_baseline_t3_from_t4,
     )
+    if not success:
+        # Without this the command failed with no visible reason.
+        print(message, file=sys.stderr)
     return 0 if success else 1
 
 

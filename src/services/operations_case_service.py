@@ -7,6 +7,7 @@ Toàn bộ dữ liệu là chỉ đọc (read-only) và cục bộ (local-only).
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -26,6 +27,8 @@ from src.services.operations_knowledge import (
     is_missing_staffing_baseline_match,
     is_preflight_source_validation_failure_match,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 _EVIDENCE_VERIFICATIONS = frozenset({"verified", "missing", "mismatch"})
@@ -1060,6 +1063,7 @@ def find_relevant_error_case(
             try:
                 case = assemble_operational_case(history_root, run_id, language)
             except Exception:
+                LOGGER.warning("Ignored error in find_relevant_error_case", exc_info=True)
                 continue
 
             score = compute_case_relevance(case, question, language)

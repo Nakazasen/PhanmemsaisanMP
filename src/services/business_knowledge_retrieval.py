@@ -25,6 +25,7 @@ from typing import Any, Protocol, Sequence, runtime_checkable
 
 from src.services.business_chat_knowledge import get_source_label, get_source_registry
 from src.services.business_knowledge_index import DocumentChunk, get_knowledge_index
+from src.utils.text_and_hash import normalize_query_text as _normalize_text
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("vi", "en", "ja")
 MIN_CONFIDENCE_SCORE: int = 7
@@ -155,7 +156,7 @@ def classify_question_intent(query: str, language: str = "vi") -> str:
     # 2. Kiểm tra câu hỏi cần làm rõ phạm vi (clarify)
     for p in _CLARIFY_PATTERNS:
         if p.search(norm) or p.search(unaccented):
-            # Nếu câu hỏi đã có đầy đủ FY và Cost Center cụ thể (vd: FY2028 phòng 1412000040), giữ là business
+            # Nếu câu hỏi đã có đầy đủ FY và Cost Center cụ thể (vd: FY2028 kèm mã CC 10 chữ số), giữ là business
             has_fy = bool(re.search(r"\bfy20\d\d\b", norm, re.IGNORECASE))
             has_cc = bool(re.search(r"\b\d{4,}\b", norm))
             if has_fy and has_cc:
@@ -169,11 +170,6 @@ def classify_question_intent(query: str, language: str = "vi") -> str:
 
     # 4. Mặc định an toàn: business
     return "business"
-
-
-def _normalize_text(text: str) -> str:
-    """Normalize text for matching: NFC, lowercase, strip."""
-    return unicodedata.normalize("NFC", text).lower().strip()
 
 
 def _strip_vietnamese_diacritics(text: str) -> str:

@@ -3,6 +3,7 @@ from pathlib import Path
 
 from src.services.i18n import set_current_language, t, DEFAULT_LANGUAGE
 from src.universal_app import _friendly_error_message, MPManagerApp
+from tests.gui_source import read_gui_source
 
 
 def test_dynamic_error_formatting_in_all_languages():
@@ -103,7 +104,7 @@ class MockRoot:
 
 
 def test_main_screen_hides_requested_actions_and_keeps_source_order_visible():
-    source = Path("src/universal_app.py").read_text(encoding="utf-8")
+    source = read_gui_source()
     actions_start = source.index("        actions = ttk.Frame(container)")
     actions_end = source.index("        log_frame = ttk.Frame(shell)", actions_start)
     main_screen_actions = source[actions_start:actions_end]

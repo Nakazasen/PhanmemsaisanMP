@@ -2,6 +2,7 @@
 
 Đọc trung tâm chi phí, tài khoản và quy tắc phân bổ từ các tệp Excel nguồn.
 """
+import logging
 import csv
 import sqlite3
 import os
@@ -17,6 +18,8 @@ from src.services.fiscal_run import resolve_uniform_policy_path
 import sys
 
 from src.engine.uniform_cup_rules import SOURCE_BACKED_UNIFORM_ITEM_SPECS, normalize_uniform_text
+
+LOGGER = logging.getLogger(__name__)
 
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
@@ -709,17 +712,17 @@ def load_allocation_rules(
             try:
                 cursor.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
             except Exception:
-                pass
+                LOGGER.warning("Ignored error in load_allocation_rules", exc_info=True)
             try:
                 cursor.execute(f"RELEASE SAVEPOINT {savepoint}")
             except Exception:
-                pass
+                LOGGER.warning("Ignored error in load_allocation_rules", exc_info=True)
         else:
             # RELEASE succeeded, so a later commit failure has no savepoint to use.
             try:
                 conn.rollback()
             except Exception:
-                pass
+                LOGGER.warning("Ignored error in load_allocation_rules", exc_info=True)
         raise
     print(f"Đã nạp {count} quy tắc phân bổ.")
     return count

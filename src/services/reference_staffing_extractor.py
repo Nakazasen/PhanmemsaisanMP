@@ -1,6 +1,7 @@
 """Trích xuất dữ liệu nhân sự phòng ban có thể truy nguyên từ mẫu kế hoạch tổng thể của công ty."""
 from __future__ import annotations
 
+import logging
 import ast
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -21,6 +22,8 @@ from openpyxl.worksheet.worksheet import Worksheet
 from src.parsers.extracted_headcount_time_plan import parse_extracted_headcount_time_plan
 from src.parsers.headcount_time_plan import parse_headcount_time_plan
 from src.utils.excel_helpers import get_fy_months, normalize_cc_code
+
+LOGGER = logging.getLogger(__name__)
 
 # Retained only for compatibility with callers importing the former constant.
 # This identifier is deliberately not written to the company-form workbook.
@@ -368,7 +371,7 @@ class _CompanyFormRenderer:
                 except Exception:
                     # Excel may already have terminated or disconnected its RPC server.
                     # Generation has finished at this point; cleanup must not mask its result.
-                    pass
+                    LOGGER.warning("Ignored error in __exit__", exc_info=True)
         finally:
             if self._com_initialized and self._pythoncom is not None:
                 self._pythoncom.CoUninitialize()

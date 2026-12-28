@@ -2,15 +2,16 @@ from pathlib import Path
 
 from src.parsers.manual_event_drivers import OPTIONAL_COLUMNS, TEMPLATE_COLUMNS
 from src.parsers.manual_headcount import BUS_DRIVER_COLUMNS, BUS_DRIVER_FILENAME, get_required_headcount_periods
-from src.universal_app import (
+from src.ui.headcount_validation import (
     format_headcount_save_errors,
     validate_bus_headcount_save_rows,
     validate_headcount_save_period_rows,
 )
+from tests.gui_source import read_gui_source
 
 
 def test_event_driver_gui_has_dedicated_bus_passenger_inputs():
-    source = Path("src/universal_app.py").read_text(encoding="utf-8")
+    source = read_gui_source()
 
     assert "Người biệt phái đi xe bus" in source
     assert "Người Việt Nam đi xe bus" in source
@@ -20,7 +21,7 @@ def test_event_driver_gui_has_dedicated_bus_passenger_inputs():
 
 
 def test_annual_staffing_editor_uses_project_canonical_and_annual_manual_stores():
-    source = Path("src/universal_app.py").read_text(encoding="utf-8")
+    source = read_gui_source()
     load_start = source.index("        def load_cc(*_):")
     save_start = source.index("        def nonneg(text,label):", load_start)
     load_source = source[load_start:save_start]
@@ -89,7 +90,7 @@ def test_headcount_save_partially_blank_baseline_keeps_explicit_zero_and_no_old_
     formatted = format_headcount_save_errors(errors)
     assert formatted == ""
 
-    source = Path("src/universal_app.py").read_text(encoding="utf-8")
+    source = read_gui_source()
     assert "conn=get_connection(self._manual_input_store(fiscal_year))" in source
     assert "save_manual_baseline_override(conn,fiscal_year,cc" in source
     assert "save_manual_time_overrides(conn,fiscal_year,cc" in source

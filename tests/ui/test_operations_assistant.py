@@ -813,7 +813,7 @@ class TestRunHistoryOperationsAssistantIntegration(unittest.TestCase):
              patch("src.universal_app.ttk.Label", return_value=MagicMock()), \
              patch("src.universal_app.ttk.Entry", return_value=MagicMock()), \
              patch("src.universal_app.ttk.Combobox", return_value=MagicMock()), \
-             patch("src.universal_app.filter_runs", return_value=rows), \
+             patch("src.ui.run_history_window.filter_runs", return_value=rows), \
              patch("src.universal_app.threading.Thread", side_effect=SynchronousThread):
             app.open_run_history()
 
@@ -833,7 +833,7 @@ class TestRunHistoryOperationsAssistantIntegration(unittest.TestCase):
         self.assertEqual(assistant_btn.state, "disabled")
 
         with patch("src.universal_app.messagebox.showwarning") as mock_warn, \
-             patch("src.universal_app.assemble_operational_case") as mock_assemble:
+             patch("src.ui.run_history_window.assemble_operational_case") as mock_assemble:
             assistant_btn.command()
             mock_warn.assert_called_once()
             args, kwargs = mock_warn.call_args
@@ -852,7 +852,7 @@ class TestRunHistoryOperationsAssistantIntegration(unittest.TestCase):
         self.assertEqual(assistant_btn.state, "disabled")
 
         with patch("src.universal_app.messagebox.showinfo") as mock_info, \
-             patch("src.universal_app.assemble_operational_case") as mock_assemble:
+             patch("src.ui.run_history_window.assemble_operational_case") as mock_assemble:
             assistant_btn.command()
             mock_info.assert_called_once()
             args, kwargs = mock_info.call_args
@@ -886,7 +886,7 @@ class TestRunHistoryOperationsAssistantIntegration(unittest.TestCase):
             table.set_selection("node_0")
 
             fake_case = _make_confirmed_case(lang, run_id="run-FAILED")
-            with patch("src.universal_app.assemble_operational_case", return_value=fake_case) as mock_assemble, \
+            with patch("src.ui.run_history_window.assemble_operational_case", return_value=fake_case) as mock_assemble, \
                  patch("src.universal_app.OperationsBusinessChatDialog.open_with_case") as mock_open_with_case:
                 assistant_btn.command()
 
@@ -910,7 +910,7 @@ class TestRunHistoryOperationsAssistantIntegration(unittest.TestCase):
 
         for lang in ("vi", "en", "ja"):
             set_current_language(lang)
-            with patch("src.universal_app.assemble_operational_case", side_effect=RuntimeError("corrupt JSON in pipeline_stage_evidence.json at C:/path/raw/traceback")), \
+            with patch("src.ui.run_history_window.assemble_operational_case", side_effect=RuntimeError("corrupt JSON in pipeline_stage_evidence.json at C:/path/raw/traceback")), \
                  patch("src.universal_app.messagebox.showerror") as mock_error:
                 assistant_btn.command()
 

@@ -1,15 +1,15 @@
 import pytest
 
-from pathlib import Path
 
 from openpyxl import load_workbook
 
 from src.engine.facility_file_order_preview import preview_facility_file_order
+from tests.raw_samples import raw_sample
 
 pytestmark = pytest.mark.requires_raw_excel
 
 
-SOURCE = Path("raw/施設課　MPFY2027.xlsx")
+SOURCE = raw_sample("施設課　MPFY2027.xlsx")
 
 CC = "1412000040"
 

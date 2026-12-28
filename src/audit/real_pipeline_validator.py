@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -13,6 +12,7 @@ from openpyxl import load_workbook
 from src.audit.exchange_rate_audit import assert_exchange_rate_formulas_safe
 from src.utils.excel_helpers import find_hub_sheet_name
 from src.utils.fiscal_periods import fiscal_baseline_period, fiscal_periods
+from src.utils.text_and_hash import sha256_file as _sha256_file
 
 REQUIRED_AUDIT_WORKBOOKS = (
     "BAO_CAO_LAN_CHAY.xlsx",
@@ -65,14 +65,6 @@ def _readonly_connection(path: Path) -> sqlite3.Connection:
     )
     connection.row_factory = sqlite3.Row
     return connection
-
-
-def _sha256_file(path: Path) -> str:
-    digest = sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _load_json(path: Path) -> dict[str, Any]:

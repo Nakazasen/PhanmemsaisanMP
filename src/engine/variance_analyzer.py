@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
+import logging
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Tuple, Any
 import os
@@ -11,6 +12,8 @@ from enum import Enum
 import warnings
 
 from openpyxl.utils.cell import column_index_from_string, coordinate_from_string
+
+LOGGER = logging.getLogger(__name__)
 
 class VarianceStatus(Enum):
     INCREASE = "Tăng"
@@ -64,7 +67,7 @@ def _resolve_hub_sheet_name(filepath: str) -> str:
             name = find_hub_sheet_name(wb)
             return name
         except Exception:
-            pass
+            LOGGER.warning("Ignored error in _resolve_hub_sheet_name", exc_info=True)
         # Fallback: tìm sheet có chứa '内訳'
         hub_candidates = [s for s in wb.sheetnames if "内訳" in s]
         if len(hub_candidates) == 1:

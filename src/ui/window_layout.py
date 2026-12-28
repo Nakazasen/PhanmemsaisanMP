@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import ctypes
 from ctypes import wintypes
 import sys
 import tkinter as tk
 from typing import Any, Callable, Iterable
+
+LOGGER = logging.getLogger(__name__)
 
 _GA_ROOT = 2
 _MONITOR_DEFAULTTONEAREST = 2
@@ -149,14 +152,14 @@ def get_monitor_work_area(widget: Any = None) -> tuple[int, int, int, int]:
                     if work.right > work.left and work.bottom > work.top:
                         return (int(work.left), int(work.top), int(work.right), int(work.bottom))
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in get_monitor_work_area", exc_info=True)
         try:
             rect = _RECT()
             if user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
                 if rect.right > rect.left and rect.bottom > rect.top:
                     return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in get_monitor_work_area", exc_info=True)
 
     screen_w = 1280
     screen_h = 720
@@ -168,7 +171,7 @@ def get_monitor_work_area(widget: Any = None) -> tuple[int, int, int, int]:
         if callable(sh_fn):
             screen_h = max(240, int(sh_fn()))
     except Exception:
-        pass
+        LOGGER.debug("Ignored error in get_monitor_work_area", exc_info=True)
     usable_h = screen_h - 48 if screen_h > 240 else screen_h
     return (0, 0, screen_w, usable_h)
 
@@ -257,7 +260,7 @@ def place_window_in_work_area(
             req_w = max(int(preferred_width or 0), measured_w) if fit_content else int(preferred_width or measured_w)
             req_h = max(int(preferred_height or 0), measured_h) if fit_content else int(preferred_height or measured_h)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in place_window_in_work_area", exc_info=True)
 
     anchor_widget = parent if _mapped_anchor_rect(parent) is not None else (parent if parent is not None else window)
     work_area = get_monitor_work_area(anchor_widget)
@@ -278,7 +281,7 @@ def place_window_in_work_area(
         try:
             minsize_fn(eff_min_w, eff_min_h)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in place_window_in_work_area", exc_info=True)
     try:
         # Use explicit "+{x}+{y}" so negative coordinates encode as "+-100+-50" in Tk.
         geometry_fn(f"{width}x{height}+{x}+{y}")
@@ -338,7 +341,7 @@ def enable_window_minmax_buttons(window: Any) -> None:
         try:
             after_idle(lambda: apply_window_minmax_buttons(window))
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in enable_window_minmax_buttons", exc_info=True)
     if getattr(window, "_mp_minmax_hooked", False):
         return
     bind_fn = getattr(window, "bind", None)
@@ -353,13 +356,13 @@ def enable_window_minmax_buttons(window: Any) -> None:
             try:
                 after_idle(lambda: apply_window_minmax_buttons(window))
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _on_map", exc_info=True)
 
     try:
         bind_fn("<Map>", _on_map, add="+")
         setattr(window, "_mp_minmax_hooked", True)
     except Exception:
-        pass
+        LOGGER.debug("Ignored error in enable_window_minmax_buttons", exc_info=True)
 
 
 def transfer_modal_grab(window: Any, *, force: bool = False) -> Callable[[], None]:
@@ -369,13 +372,13 @@ def transfer_modal_grab(window: Any, *, force: bool = False) -> Callable[[], Non
         try:
             setattr(window, "_mp_prev_grab", None)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _restore", exc_info=True)
         try:
             if callable(getattr(window, "winfo_exists", None)) and window.winfo_exists():
                 if window.grab_current() is window:
                     window.grab_release()
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _restore", exc_info=True)
         if prev is not None and prev is not window:
             def _reacquire_prev(target: Any = prev) -> None:
                 try:
@@ -385,7 +388,7 @@ def transfer_modal_grab(window: Any, *, force: bool = False) -> Callable[[], Non
                         target.grab_set()
                         target.lift()
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _reacquire_prev", exc_info=True)
 
             try:
                 if prev.winfo_exists():
@@ -396,7 +399,7 @@ def transfer_modal_grab(window: Any, *, force: bool = False) -> Callable[[], Non
                     if prev.winfo_exists():
                         prev.after_idle(_reacquire_prev)
                 except Exception:
-                    pass
+                    LOGGER.debug("Ignored error in _restore", exc_info=True)
 
     if not isinstance(window, tk.Misc):
         return _restore
@@ -427,7 +430,7 @@ def transfer_modal_grab(window: Any, *, force: bool = False) -> Callable[[], Non
             try:
                 window.after_idle(_acquire)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in transfer_modal_grab", exc_info=True)
 
     if not getattr(window, "_mp_grab_restore_hooked", False):
         def _on_destroy(event: Any) -> None:
@@ -438,7 +441,7 @@ def transfer_modal_grab(window: Any, *, force: bool = False) -> Callable[[], Non
             window.bind("<Destroy>", _on_destroy, add="+")
             window._mp_grab_restore_hooked = True  # type: ignore[attr-defined]
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in transfer_modal_grab", exc_info=True)
 
     return _restore
 
@@ -495,7 +498,7 @@ def bind_mousewheel_to_canvas(
             if units:
                 canvas.yview_scroll(units, "units")
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _on_mousewheel", exc_info=True)
 
     toplevel.bind("<MouseWheel>", _on_mousewheel, add="+")
     return _on_mousewheel
@@ -532,14 +535,14 @@ def bind_dynamic_wraplength(
                 if abs(current - wrap) >= 2:
                     label.configure(wraplength=wrap)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _apply", exc_info=True)
 
     def _refresh() -> None:
         try:
             if container.winfo_exists():
                 _apply(int(container.winfo_width()))
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _refresh", exc_info=True)
 
     def _on_configure(event: Any) -> None:
         if getattr(event, "widget", None) is container:
@@ -565,13 +568,13 @@ def attach_tooltip(
             try:
                 widget.after_cancel(after_id)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _hide", exc_info=True)
         tip = state.pop("tip", None)
         if tip is not None:
             try:
                 tip.destroy()
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _hide", exc_info=True)
 
     def _show() -> None:
         state["after_id"] = None
@@ -610,7 +613,7 @@ def attach_tooltip(
         try:
             state["after_id"] = widget.after(delay_ms, _show)
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _schedule", exc_info=True)
 
     try:
         widget.bind("<Enter>", _schedule, add="+")
@@ -618,4 +621,4 @@ def attach_tooltip(
         widget.bind("<ButtonPress>", _hide, add="+")
         widget.bind("<Destroy>", _hide, add="+")
     except Exception:
-        pass
+        LOGGER.debug("Ignored error in attach_tooltip", exc_info=True)

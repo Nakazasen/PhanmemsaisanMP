@@ -6,12 +6,13 @@ import sys
 from openpyxl import load_workbook
 
 from src.utils import excel_helpers as helpers
+from tests.raw_samples import raw_sample
 
 pytestmark = pytest.mark.requires_raw_excel
 
 
 TEMPLATE = "FORM.xlsx"
-FACILITY_SOURCE = "raw/施設課　MPFY2027.xlsx"
+FACILITY_SOURCE = str(raw_sample("施設課　MPFY2027.xlsx"))
 CLI = "tools/create_facility_file_order_preview.py"
 
 

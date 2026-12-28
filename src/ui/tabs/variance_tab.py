@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import logging
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import os
@@ -15,6 +16,8 @@ from src.ui.window_layout import (
     enable_window_minmax_buttons,
     place_window_in_work_area,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 class VarianceTab(ttk.Frame):
     def __init__(self, parent, *args, **kwargs):
@@ -146,7 +149,7 @@ class VarianceTab(ttk.Frame):
             if isinstance(top, tk.Toplevel):
                 top.title(t("variance_analysis_btn"))
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in refresh_language", exc_info=True)
 
         if hasattr(self, "title_lbl"):
             self.title_lbl.configure(text=t("variance_tab_title"))

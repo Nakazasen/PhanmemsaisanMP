@@ -4,6 +4,7 @@ Xử lý lịch khấu hao và lãi tài sản theo quy tắc chốt cuối thá
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 from hashlib import sha256
 import math
@@ -15,6 +16,8 @@ import openpyxl
 
 from src.utils import excel_helpers as helpers
 from src.utils.source_manifest import resolve_manifest_file
+
+LOGGER = logging.getLogger(__name__)
 
 
 HEADER_ALIASES = {
@@ -223,6 +226,7 @@ def find_fixed_assets_file(source_dir: str = None) -> str | None:
             if score > 0:
                 candidates.append((score, path))
         except Exception:
+            LOGGER.warning("Ignored error in find_fixed_assets_file", exc_info=True)
             continue
     if candidates:
         highest_score = max(score for score, _ in candidates)

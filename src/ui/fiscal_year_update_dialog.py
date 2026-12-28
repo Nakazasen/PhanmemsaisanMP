@@ -8,6 +8,7 @@ hỗ trợ đọc cấu trúc tệp Excel tham khảo (không tự suy diễn qu
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import re
 import tkinter as tk
@@ -29,6 +30,8 @@ from src.ui.window_layout import (
     place_window_in_work_area,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 
 _ACTIVE_UPDATE_DIALOGS: Dict[Any, FiscalYearKnowledgeUpdateDialog] = {}
 
@@ -41,7 +44,7 @@ def apply_modern_dialog_style(window: Any) -> None:
         pywinstyles.change_header_color(window, color="#F1F5F9")
         pywinstyles.change_title_color(window, color="#1E293B")
     except Exception:
-        pass
+        LOGGER.debug("Ignored error in apply_modern_dialog_style", exc_info=True)
 
 
 class FiscalYearKnowledgeUpdateDialog:
@@ -494,7 +497,7 @@ class FiscalYearKnowledgeUpdateDialog:
                 try:
                     self.on_published()
                 except Exception:
-                    pass
+                    LOGGER.warning("Ignored error in _handle_publish", exc_info=True)
             self.close()
         else:
             messagebox.showerror("Lỗi xuất bản kiến thức AI", message, parent=self.window)

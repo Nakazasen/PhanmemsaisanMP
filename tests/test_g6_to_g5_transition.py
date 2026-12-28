@@ -11,6 +11,7 @@ from src.services.manual_staffing_overrides import (
     save_manual_g6_to_g5_transitions,
 )
 from src.utils.fiscal_periods import fiscal_periods
+from tests.gui_source import read_gui_source
 
 
 def make_conn():
@@ -131,7 +132,7 @@ def test_g6_to_g5_label_is_available_in_all_ui_languages():
 
 
 def test_manual_headcount_screen_loads_and_saves_the_transition_series():
-    source = Path("src/universal_app.py").read_text(encoding="utf-8")
+    source = read_gui_source()
     assert '"g6_to_g5"' in source
     assert 't("hc_header_g6_to_g5")' in source
     assert "fact_manual_g6_to_g5_transition" in source

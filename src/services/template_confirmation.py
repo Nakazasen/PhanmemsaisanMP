@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-import hashlib
 import os
 from pathlib import Path
 from typing import Any, Mapping
@@ -16,6 +15,7 @@ from src.utils.excel_helpers import (
     find_form_template_structure_issues,
     find_hub_sheet_name,
 )
+from src.utils.text_and_hash import sha256_file
 
 
 @dataclass(frozen=True)
@@ -39,15 +39,6 @@ class FormInspection:
             **asdict(self),
             "confirmed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-
-
-def sha256_file(path: str | Path) -> str:
-    """Return a streaming SHA-256 without loading a workbook into memory."""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def inspect_form(path: str | Path) -> FormInspection:

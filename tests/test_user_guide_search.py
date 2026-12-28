@@ -3,7 +3,8 @@ from src.services.user_guide_content import (
     get_user_guide_search_suggestions,
     get_user_guide_text,
 )
-from src.universal_app import USER_GUIDE_TEXT_LATEST, filter_user_guide_text
+from src.services.user_guide_content import filter_user_guide_text
+from src.universal_app import USER_GUIDE_TEXT_LATEST
 
 
 def test_guide_search_is_accent_insensitive_and_returns_compact_matches():

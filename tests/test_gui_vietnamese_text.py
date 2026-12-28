@@ -1,7 +1,8 @@
 from pathlib import Path
+from tests.gui_source import read_gui_source
 
 
-SOURCE = Path("src/universal_app.py").read_text(encoding="utf-8")
+SOURCE = read_gui_source()
 
 
 def test_gui_labels_and_messages_do_not_reintroduce_english_terms():

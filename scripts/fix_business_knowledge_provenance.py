@@ -1,11 +1,13 @@
 """Fix and synchronize section-level provenance across all MP2027 business knowledge files."""
 
-import hashlib
 import json
 import sys
 from pathlib import Path
 
 repo_root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(repo_root))
+
+from src.services.business_knowledge_index import source_text_hashes  # noqa: E402
 
 # 1. Topic provenance mappings for all 22 curated topics
 TOPIC_PROVENANCE = {
@@ -763,8 +765,7 @@ def apply_and_verify():
         p = repo_root / it["source_path"]
         assert p.is_file(), f"Missing file {it['source_path']}"
         raw = p.read_bytes()
-        curr_sha = hashlib.sha256(raw).hexdigest()
-        assert curr_sha == it["source_sha256"], f"SHA mismatch for {it['source_path']}"
+        assert it["source_sha256"] in source_text_hashes(raw), f"SHA mismatch for {it['source_path']}"
         txt = raw.decode("utf-8", errors="ignore")
         assert it["source_section"] in txt, f"Section {repr(it['source_section'])} not in {it['source_path']}"
 

@@ -40,6 +40,7 @@ from src.services.preflight_cache import (
     save_cached_preflight,
 )
 from src.services.project_config import ProjectConfig
+from src.ui import headcount_editor
 from src.universal_app import MPManagerApp, _preflight_approval_signature
 from src.utils import source_manifest as source_manifest_module
 from src.utils.source_manifest import (
@@ -890,7 +891,7 @@ def test_headcount_editor_v2_does_not_overwrite_bus_with_zero_and_rolls_back_on_
 
         # 3. Explicitly changing bus from 4 -> 0 when CSV is locked rolls back DB change.
         monkeypatch.setattr(
-            universal_app_module,
+            headcount_editor,
             "upsert_bus_headcount_csv",
             lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("locked by Excel")),
         )
@@ -902,7 +903,7 @@ def test_headcount_editor_v2_does_not_overwrite_bus_with_zero_and_rolls_back_on_
         conn.close()
 
         # 4. Once unlocked, explicit change 4 -> 0 updates both CSV and DB.
-        monkeypatch.setattr(universal_app_module, "upsert_bus_headcount_csv", upsert_bus_headcount_csv)
+        monkeypatch.setattr("src.ui.headcount_editor.upsert_bus_headcount_csv", upsert_bus_headcount_csv)
         save_btn2.invoke()
         assert read_bus_headcount_csv(str(source_dir))["1412000006"]["bus_vietnamese_count"] == 0.0
         conn = get_connection(project.fiscal_paths(2028).manual_input_store)

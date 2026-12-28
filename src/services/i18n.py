@@ -8,7 +8,10 @@ Hỗ trợ 3 ngôn ngữ:
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable
+
+LOGGER = logging.getLogger(__name__)
 
 SUPPORTED_LANGUAGES: dict[str, str] = {
     "vi": "Tiếng Việt",
@@ -109,7 +112,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preflight_comparing": "Đang đối chiếu nguồn đã chọn...",
         "preflight_deep_scanning": "Đang quét kỹ FORM và toàn bộ nguồn...",
         "preflight_meta_scanning": "Đang kiểm tra xem các tệp đã chọn có thay đổi không...",
-        "preflight_cannot_check": "Chưa thể kiểm tra: {error}",
         "workflow_next_fiscal_year": "Việc cần làm tiếp theo: nhập đúng năm tài chính.",
         "workflow_next_sources": "Việc cần làm tiếp theo: chọn đủ FORM, nguồn chi phí và nguồn nhân sự cùng năm.",
         "workflow_next_baseline": "Việc cần làm tiếp theo: xử lý dữ liệu mốc tháng 3 cho CC {cc}, rồi bấm “CHẠY TÍNH TOÁN” để tiếp tục.",
@@ -206,7 +208,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "headcount_source_unknown_cc_desc": "Nếu xác nhận, dữ liệu sẽ được nhập theo nguyên CC trong A5; chương trình không tự tạo master. Sau đó cần đề nghị bổ sung CC vào danh mục.",
         "headcount_source_name_mismatch_group": "Tên B5 không xác minh tự động được",
         "headcount_source_name_mismatch_desc": "Chỉ xác nhận nếu CC A5 và tên hiển thị B5 đúng với phòng ban thực tế.",
-        "btn_cancel": "Hủy",
         "btn_continue_selection": "Tiếp tục với lựa chọn",
         "invalid_template_title": "Tệp mẫu không hợp lệ",
         "invalid_cost_source_title": "Thư mục nguồn không hợp lệ",
@@ -245,7 +246,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reload_cc_success_msg": "Đã nạp {count} Trung tâm chi phí từ tệp mẫu.",
         "reload_cc_failed_title": "Không thể nạp Trung tâm chi phí",
         "invalid_form_structure_title": "FORM không đúng cấu trúc",
-        "invalid_form_structure_msg": "FORM không đúng cấu trúc.\nVui lòng chọn lại tệp hoặc kiểm tra các trang tính bắt buộc.",
         "run_history_title": "Lịch sử lần chạy",
         "history_read_failed_title": "Không đọc được lịch sử",
         "invalid_filter_title": "Bộ lọc không hợp lệ",
@@ -332,7 +332,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "history_col_cc": "Mã phòng",
         "history_col_output": "Kết quả",
         "history_col_error": "Ghi chú",
-        "btn_filter": "Lọc",
         "btn_filtering": "Đang lọc…",
         "btn_open_output": "Mở kết quả",
         "btn_open_preflight": "Báo cáo kiểm tra",
@@ -863,6 +862,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cagent_auth_required_notice": "Cần đăng nhập C-Agent để gửi câu hỏi.",
         "cagent_session_expired_notice": "Phiên C-Agent đã hết hạn. Vui lòng đăng nhập lại.",
         "cagent_refresh_in_progress": "Đang làm mới phiên C-Agent...",
+        "cagent_error_busy": "Máy chủ C-Agent đang bận hoặc bảo trì (mã {code}). Vui lòng thử lại sau vài phút.",
+        "cagent_error_network": "Không kết nối được máy chủ C-Agent. Hãy kiểm tra mạng công ty rồi thử lại.",
+        "cagent_error_timeout": "Đã hết thời gian chờ: C-Agent chưa trả lời sau {seconds} giây. Hãy thử lại hoặc hỏi ngắn gọn hơn.",
+        "cagent_login_show_password": "Hiện mật khẩu",
+        "cagent_login_help_title": "Chưa từng đăng nhập hoặc không nhớ mật khẩu?",
+        "cagent_login_open_page": "Mở trang đăng nhập C-Agent",
+        "cagent_login_open_page_failed": "Không mở được trình duyệt. Hãy chép địa chỉ này vào trình duyệt: {url}",
+        "cagent_login_help_steps": "1. Bấm nút bên dưới để mở trang đăng nhập C-Agent bằng trình duyệt.\n2. Tên đăng nhập là mã nhân viên của bạn, dạng tvn... Nếu trình duyệt đã lưu mật khẩu, ô mật khẩu sẽ tự điền; bấm hình con mắt để xem. Nếu không thấy, mở Cài đặt của trình duyệt, vào mục Mật khẩu và tìm kdtvn-ai.cmcts.vn.\n3. Nhập đúng tên và mật khẩu đó vào hai ô phía trên rồi bấm Đăng nhập. Chỉ cần làm một lần, các lần sau phần mềm tự kết nối.",
+        "cagent_login_help_first_time": "4. Nếu chưa từng đăng nhập: {hint}",
+        "cagent_login_help_ask_admin": "hãy hỏi người quản trị phần mềm để biết mật khẩu ban đầu.",
+        "cagent_login_help_attempts": "Đừng thử nhiều lần liên tiếp vì tài khoản có thể bị tạm khóa. Hãy làm theo các bước bên dưới.",
     },
     "ja": {
         "variance_chart_btn": "変動グラフ",
@@ -952,7 +962,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preflight_comparing": "選択されたソースを照合中...",
         "preflight_deep_scanning": "FORMと全ソースを詳細スキャン中...",
         "preflight_meta_scanning": "選択したファイルに変更がないか確認中...",
-        "preflight_cannot_check": "検証できません: {error}",
         "workflow_next_fiscal_year": "次の操作: 正しい会計年度を入力してください。",
         "workflow_next_sources": "次の操作: 同一年度のFORM、費用ソース、人員ソースを選択してください。",
         "workflow_next_baseline": "次の操作: CC {cc} の3月基準データを処理してから、「計算実行」をクリックしてください。",
@@ -1049,7 +1058,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "headcount_source_unknown_cc_desc": "チェックした場合、A5のCCコードのままインポートされます。",
         "headcount_source_name_mismatch_group": "B5部署名の自動検証不一致",
         "headcount_source_name_mismatch_desc": "A5のCCとB5の部署名が実際の部署と一致している場合のみチェックしてください。",
-        "btn_cancel": "キャンセル",
         "btn_continue_selection": "選択内容で続行",
         "invalid_template_title": "無効なテンプレートファイル",
         "invalid_cost_source_title": "無効なソースフォルダ",
@@ -1088,7 +1096,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reload_cc_success_msg": "テンプレートから {count} コストセンターを読み込みました。",
         "reload_cc_failed_title": "CCを読み込めません",
         "invalid_form_structure_title": "FORMの構成が無効です",
-        "invalid_form_structure_msg": "FORMの構成が無効です。\nファイルを再選択するか、必須シートを確認してください。",
         "run_history_title": "実行履歴",
         "history_read_failed_title": "履歴を読み込めません",
         "invalid_filter_title": "無効なフィルター",
@@ -1175,7 +1182,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "history_col_cc": "CCコード",
         "history_col_output": "出力",
         "history_col_error": "メモ",
-        "btn_filter": "フィルタ",
         "btn_filtering": "フィルタ中…",
         "btn_open_output": "出力を開く",
         "btn_open_preflight": "検証レポート",
@@ -1698,6 +1704,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cagent_auth_required_notice": "質問を送信するにはC-Agentへのログインが必要です。",
         "cagent_session_expired_notice": "C-Agentセッションの期限が切れました。再ログインしてください。",
         "cagent_refresh_in_progress": "C-Agentセッションを更新中...",
+        "cagent_error_busy": "C-Agentサーバーが混雑中またはメンテナンス中です(コード {code})。数分後に再度お試しください。",
+        "cagent_error_network": "C-Agentサーバーに接続できません。社内ネットワークを確認して再度お試しください。",
+        "cagent_error_timeout": "タイムアウト: {seconds}秒待ってもC-Agentから応答がありません。再試行するか、質問を短くしてください。",
+        "cagent_login_show_password": "パスワードを表示",
+        "cagent_login_help_title": "初めてのログイン、またはパスワードを忘れた場合",
+        "cagent_login_open_page": "C-Agentログインページを開く",
+        "cagent_login_open_page_failed": "ブラウザーを開けません。このアドレスをブラウザーに貼り付けてください: {url}",
+        "cagent_login_help_steps": "1. 下のボタンを押して、ブラウザーでC-Agentのログインページを開きます。\n2. ユーザー名は社員番号(tvn...)です。ブラウザーにパスワードが保存されていれば自動入力されます。目のアイコンを押すと確認できます。表示されない場合は、ブラウザーの設定の「パスワード」で kdtvn-ai.cmcts.vn を検索してください。\n3. 同じユーザー名とパスワードを上の欄に入力し、「ログイン」を押します。操作は一度だけで、次回からは自動で接続します。",
+        "cagent_login_help_first_time": "4. 一度もログインしたことがない場合: {hint}",
+        "cagent_login_help_ask_admin": "初期パスワードはソフトウェア管理者にお問い合わせください。",
+        "cagent_login_help_attempts": "続けて何度も試すと、アカウントが一時的にロックされることがあります。下の手順をご確認ください。",
     },
     "en": {
         "variance_chart_btn": "Variance Chart",
@@ -1787,7 +1804,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "preflight_comparing": "Comparing selected sources...",
         "preflight_deep_scanning": "Deep scanning FORM and all sources...",
         "preflight_meta_scanning": "Checking whether the selected files have changed...",
-        "preflight_cannot_check": "Cannot check: {error}",
         "workflow_next_fiscal_year": "Next step: Enter the correct fiscal year.",
         "workflow_next_sources": "Next step: Select FORM, cost sources, and staffing sources for the same fiscal year.",
         "workflow_next_baseline": "Next step: resolve the March baseline for CC {cc}, then click 'RUN CALCULATION' to continue.",
@@ -1884,7 +1900,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "headcount_source_unknown_cc_desc": "If confirmed, data will be imported under the exact A5 CC code; master record is not auto-created.",
         "headcount_source_name_mismatch_group": "B5 Department Name Auto-Verification Mismatch",
         "headcount_source_name_mismatch_desc": "Only confirm if A5 CC and B5 name match the actual department.",
-        "btn_cancel": "Cancel",
         "btn_continue_selection": "Continue with Selection",
         "invalid_template_title": "Invalid Template File",
         "invalid_cost_source_title": "Invalid Cost Source Folder",
@@ -1923,7 +1938,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "reload_cc_success_msg": "Loaded {count} Cost Centers from template.",
         "reload_cc_failed_title": "Cannot Load Cost Centers",
         "invalid_form_structure_title": "Invalid FORM Structure",
-        "invalid_form_structure_msg": "FORM structure is invalid.\nPlease reselect the file or verify required sheets.",
         "run_history_title": "Run History",
         "history_read_failed_title": "Cannot Read History",
         "invalid_filter_title": "Invalid Filter",
@@ -2010,7 +2024,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "history_col_cc": "CC Code",
         "history_col_output": "Output",
         "history_col_error": "Notes",
-        "btn_filter": "Filter",
         "btn_filtering": "Filtering…",
         "btn_open_output": "Open Output",
         "btn_open_preflight": "Preflight Report",
@@ -2533,6 +2546,17 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "cagent_auth_required_notice": "Sign in to C-Agent to send questions.",
         "cagent_session_expired_notice": "Your C-Agent session expired. Please sign in again.",
         "cagent_refresh_in_progress": "Refreshing C-Agent session...",
+        "cagent_error_busy": "The C-Agent server is busy or under maintenance (code {code}). Please try again in a few minutes.",
+        "cagent_error_network": "Cannot reach the C-Agent server. Check the company network and try again.",
+        "cagent_error_timeout": "Timed out: C-Agent did not answer within {seconds} seconds. Try again or ask a shorter question.",
+        "cagent_login_show_password": "Show password",
+        "cagent_login_help_title": "Never signed in, or forgot your password?",
+        "cagent_login_open_page": "Open the C-Agent sign-in page",
+        "cagent_login_open_page_failed": "The browser could not be opened. Copy this address into your browser: {url}",
+        "cagent_login_help_steps": "1. Click the button below to open the C-Agent sign-in page in your browser.\n2. Your username is your employee ID, starting with tvn. If the browser saved your password, it fills in by itself; click the eye icon to see it. Otherwise open the browser settings, go to Passwords and search for kdtvn-ai.cmcts.vn.\n3. Type the same username and password into the two boxes above and click Sign in. You only do this once; the app reconnects by itself afterwards.",
+        "cagent_login_help_first_time": "4. If you have never signed in: {hint}",
+        "cagent_login_help_ask_admin": "ask the software administrator for your initial password.",
+        "cagent_login_help_attempts": "Do not keep retrying: the account may be locked temporarily. Follow the steps below.",
     },
 }
 
@@ -2714,7 +2738,7 @@ def set_current_language(lang: str) -> None:
         try:
             listener(_CURRENT_LANGUAGE)
         except Exception:
-            pass
+            LOGGER.warning("Ignored error in set_current_language", exc_info=True)
 
 
 def get_supported_languages() -> list[tuple[str, str]]:

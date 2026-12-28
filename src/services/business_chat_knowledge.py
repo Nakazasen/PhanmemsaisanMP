@@ -26,6 +26,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
+from src.utils.text_and_hash import normalize_query_text as _normalize_text
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("vi", "en", "ja")
 _REQUIRED_ENTRY_FIELDS: tuple[str, ...] = ("title", "keywords", "answer_context", "safe_steps")
@@ -245,11 +246,6 @@ def reload_catalog(path: Path | None = None) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Text normalization and tokenization
 # ---------------------------------------------------------------------------
-
-def _normalize_text(text: str) -> str:
-    """Normalize text for matching: NFC, lowercase, strip."""
-    return unicodedata.normalize("NFC", text).lower().strip()
-
 
 def _strip_vietnamese_diacritics(text: str) -> str:
     """Strip Vietnamese diacritical marks for fuzzy matching.

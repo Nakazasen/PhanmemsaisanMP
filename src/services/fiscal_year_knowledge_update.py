@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -26,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+
+LOGGER = logging.getLogger(__name__)
 
 SUPPORTED_LANGUAGES: tuple[str, ...] = ("vi", "en", "ja")
 _UPDATES_DIR_RELATIVE_PATH: str = "docs/knowledge/business_chat/updates"
@@ -251,7 +254,8 @@ def list_updates(fiscal_year: str | None = None, repo_root: Path | None = None) 
                 data = json.loads(update_file.read_text(encoding="utf-8"))
                 item = FiscalYearUpdateItem.from_dict(data)
                 items.append(item)
-            except Exception:
+            except Exception as exc:
+                LOGGER.warning("Skipping unreadable knowledge update %s: %s", update_file.name, exc)
                 continue
 
     return items
@@ -335,7 +339,8 @@ def publish_update(
 
         return True, f"Cập nhật thành công kiến thức AI cho năm tài chính {item.fiscal_year} (Mã: {item.update_id})."
 
-    except Exception as exc:
+    except Exception:
+        LOGGER.exception("AI knowledge update %s failed; restoring the previous state.", item.update_id)
         # Restore both the update pack and every generated RAG artifact.  A failed
         # rebuild must never leave the UI using a half-rebuilt index/report set.
         if old_content is not None:
@@ -347,7 +352,7 @@ def publish_update(
             _restore_generated_artifacts(artifact_snapshots)
             _reload_restored_index()
         except Exception:
-            pass
+            LOGGER.exception("Restoring the AI knowledge artifacts failed.")
 
         return False, "Không thể cập nhật kiến thức AI. Dữ liệu trước khi cập nhật đã được giữ nguyên."
 
@@ -382,12 +387,13 @@ def deactivate_update(
 
         return True, f"Đã vô hiệu hóa bản cập nhật '{update_id}' của {fiscal_year}."
     except Exception:
+        LOGGER.exception("Deactivating AI knowledge update %s failed; restoring the previous state.", update_id)
         _atomic_write_bytes(target_file, old_content)
         try:
             _restore_generated_artifacts(artifact_snapshots)
             _reload_restored_index()
         except Exception:
-            pass
+            LOGGER.exception("Restoring the AI knowledge artifacts failed.")
         return False, "Không thể vô hiệu hóa bản cập nhật. Dữ liệu trước khi thay đổi đã được giữ nguyên."
 
 

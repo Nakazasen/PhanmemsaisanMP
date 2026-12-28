@@ -7,7 +7,6 @@ khám sức khỏe, sinh nhật, xe bus, chi phí quản lý hành chính,...) d
 
 import re
 import sqlite3
-import unicodedata
 
 from src.engine.allocation_phases import AllocationPhaseCoordinator
 from src.engine.account_resolver import AccountResolutionError, resolve_account_code_for_source
@@ -20,6 +19,7 @@ from src.engine.uniform_cup_rules import (
 )
 from src.services.headcount_source_policy import HeadcountSourceError, load_canonical_headcount
 from src.utils import excel_helpers as helpers
+from src.utils.text_and_hash import normalize_match_text
 
 HEALTH_CHECK_KEYWORDS = ("kham suc khoe", "khám sức khỏe", "健康診断")
 MALE_KEYWORDS = ("cho cnv nam", " nam)", " male", "男")
@@ -83,6 +83,12 @@ NEW_HIRE_DRIVER_TOKENS = (
 NEW_HIRE_PHOTO_ONLY_TOKENS = (
     "\u793e\u54e1\u8a3c\u7528\u5199\u771f\u306e\u307f",
     "\u793e\u54e1\u8a3c\u7528\u5199\u771f",
+)
+# General-affairs items a newly assigned Japanese employee receives besides
+# uniforms. Pens, notebooks and philosophy books are Vietnamese-hire only.
+EXPAT_NEW_HIRE_ITEM_TOKENS = (
+    "社員証用ケース",
+    "ポケットカレンダー",
 )
 MANUAL_DISTRIBUTION_DRIVER_TOKENS = (
     "\u914d\u5e03\u6570",
@@ -220,10 +226,7 @@ class AllocationEngine:
         self._uniform_new_hire_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
 
     def _normalize_text(self, value: str) -> str:
-        text = unicodedata.normalize("NFKD", str(value or ""))
-        text = "".join(ch for ch in text if not unicodedata.combining(ch))
-        text = text.replace("\n", " ").replace("\u3000", " ").strip().lower()
-        return " ".join(text.split())
+        return normalize_match_text(value)
 
     def _load_sys_params(self) -> dict[str, str]:
         rows = self.conn.execute("SELECT key, value FROM sys_params").fetchall()
@@ -446,6 +449,11 @@ class AllocationEngine:
         return bool(self._extract_month_numbers(str(posting_month))) and (
             self._is_event_month_rule(posting_month) or self._is_next_event_month_rule(posting_month)
         )
+
+    def _is_monthly_new_hire_and_fixed_month_rule(self, posting_month: str | None, new_hire_driven: bool) -> bool:
+        """Return True for ``毎月 / 11月``: new hires monthly, everyone in the named month."""
+        text = str(posting_month or "")
+        return new_hire_driven and "毎月" in text and bool(self._extract_month_numbers(text))
 
     def _is_new_hire_driven_rule(self, rule, posting_month: str | None = None) -> bool:
         raw_text = " ".join(
@@ -676,6 +684,7 @@ class AllocationEngine:
         try:
             staff_new = self._new_hire_staff_delta(cc_code, period, rule=rule)
             worker_new = self._get_event_delta(cc_code, period, "headcount_worker", rule=rule)
+            expat_new = self._new_hire_expat_delta(cc_code, period)
         except HeadcountSourceError as exc:
             self._record_uniform_missing(
                 cc_code,
@@ -685,8 +694,10 @@ class AllocationEngine:
                 "Bổ sung số nhân viên và công nhân cho tháng hiện tại và tháng trước.",
                 rule,
             )
-            staff_new = worker_new = 0.0
-        result = (staff_new, worker_new, staff_new + worker_new)
+            staff_new = worker_new = expat_new = 0.0
+        # Staff/worker stay Vietnamese-only; the total also covers new expats,
+        # who follow the same uniform table.
+        result = (staff_new, worker_new, staff_new + worker_new + expat_new)
         self._uniform_new_hire_cache[cache_key] = result
         return result
 
@@ -723,7 +734,6 @@ class AllocationEngine:
     def _uniform_item_driver(
         cc_code: str,
         item_key: str,
-        staff_new: float,
         worker_new: float,
         total_new: float,
     ) -> float:
@@ -731,7 +741,8 @@ class AllocationEngine:
             if item_key == "color_hat":
                 return worker_new
             if item_key == "white_hat":
-                return staff_new
+                # Office staff, including newly assigned expats.
+                return total_new - worker_new
         return total_new
 
     def _uniform_audit_insert(
@@ -1007,7 +1018,6 @@ class AllocationEngine:
                         if self._uniform_item_driver(
                             cc_code,
                             item_key,
-                            component[1],
                             component[2],
                             component[3],
                         )
@@ -1019,7 +1029,6 @@ class AllocationEngine:
                         self._uniform_item_driver(
                             cc_code,
                             item_key,
-                            component[1],
                             component[2],
                             component[3],
                         )
@@ -1027,6 +1036,7 @@ class AllocationEngine:
                     )
                     staff_total = sum(component[1] for component in active)
                     worker_total = sum(component[2] for component in active)
+                    hire_total = sum(component[3] for component in active)
                     issue_quantity = driver_total * spec.quantity_per_hire
                     amount = issue_quantity * unit_price
                     formula = (
@@ -1043,7 +1053,7 @@ class AllocationEngine:
                         cc_code=cc_code, period=period, item_key=item_key, item_name=str(rule["item_name"]),
                         release_type=release_type, source_periods=[component[0] for component in active],
                         staff_new=staff_total, worker_new=worker_total,
-                        total_new=staff_total + worker_total,
+                        total_new=hire_total,
                         issue_quantity=issue_quantity, unit_price=unit_price, amount_vnd=amount,
                         account_code=int(target_acc), rule=rule, entitlement=entitlement, formula_expr=formula,
                     )
@@ -1116,6 +1126,26 @@ class AllocationEngine:
         staff_delta = self._get_event_delta(cc_code, period, "headcount_staff", rule=rule)
         return max(0.0, staff_delta - self._g6_to_g5_transition_count(cc_code, period))
 
+    def _new_hire_expat_delta(self, cc_code: object, period: str) -> float:
+        """Return newly assigned expats, floored so departures never offset local hires.
+
+        Missing months are already reported by the staff/worker deltas, so an
+        incomplete pair simply yields zero here.
+        """
+        cc_key = str(cc_code).strip()
+        current = self.hc_cache.get((cc_key, period))
+        previous = self.hc_cache.get((cc_key, self._get_prev_period(period)))
+        if current is None or previous is None:
+            return 0.0
+        return max(
+            0.0,
+            float(current.get("headcount_expat") or 0.0) - float(previous.get("headcount_expat") or 0.0),
+        )
+
+    def _is_expat_new_hire_item(self, rule) -> bool:
+        item_name = self._normalize_text(rule["item_name"] or "")
+        return any(self._normalize_text(token) in item_name for token in EXPAT_NEW_HIRE_ITEM_TOKENS)
+
     def _resolve_rule_driver_type(self, rule) -> str:
         driver_type = str(rule["driver_type"] or "").strip() or "headcount_all"
         if driver_type in ("headcount_male", "headcount_female"):
@@ -1165,7 +1195,8 @@ class AllocationEngine:
         hire is still a hire when worker headcount falls in the same month (and
         vice versa).  ``headcount_all`` therefore means the sum of the two
         independently floored deltas for event-driven new-hire rules, not the
-        positive delta of their net total.
+        positive delta of their net total.  Newly assigned expats are added only
+        for the items they actually receive.
         """
         if driver_type == "headcount_staff":
             return self._new_hire_staff_delta(cc_code, period, rule=rule)
@@ -1176,7 +1207,8 @@ class AllocationEngine:
         self._get_event_delta(cc_code, period, "headcount_all", rule=rule)
         staff_new = self._new_hire_staff_delta(cc_code, period, rule=rule)
         worker_new = self._get_event_delta(cc_code, period, "headcount_worker", rule=rule)
-        return staff_new + worker_new
+        expat_new = self._new_hire_expat_delta(cc_code, period) if self._is_expat_new_hire_item(rule) else 0.0
+        return staff_new + worker_new + expat_new
 
     def _requires_manual_event_source(self, rule) -> bool:
         if self._is_recruitment_health_rule(rule):
@@ -1335,7 +1367,10 @@ class AllocationEngine:
     def _requires_manual_distribution_count(self, rule) -> bool:
         # Hybrid rules with both event-month and fixed-month instructions are
         # computed from monthly headcount deltas plus fixed-month headcount.
-        if self._is_mixed_event_and_fixed_month_rule(rule["posting_month"]):
+        posting_month = rule["posting_month"]
+        if self._is_mixed_event_and_fixed_month_rule(posting_month) or self._is_monthly_new_hire_and_fixed_month_rule(
+            posting_month, self._is_new_hire_driven_rule(rule, posting_month)
+        ):
             return False
         # These audited annual rules intentionally use a fixed total-headcount
         # source (company trip: April for May posting; mooncake: September;
@@ -1531,7 +1566,12 @@ class AllocationEngine:
                 new_hire_driven = False
             if new_hire_driven and self._is_new_hire_photo_only_rule(rule):
                 continue
-            mixed_event_fixed_month = self._is_mixed_event_and_fixed_month_rule(posting_month)
+            monthly_new_hire_fixed_month = self._is_monthly_new_hire_and_fixed_month_rule(
+                posting_month, new_hire_driven
+            )
+            mixed_event_fixed_month = (
+                monthly_new_hire_fixed_month or self._is_mixed_event_and_fixed_month_rule(posting_month)
+            )
             fixed_month_numbers = self._extract_month_numbers(str(posting_month or "")) if mixed_event_fixed_month else set()
             if mixed_event_fixed_month:
                 target_periods = self.fy_months
@@ -1542,7 +1582,7 @@ class AllocationEngine:
                             driver_val = self._get_working_days(period)
                         elif mixed_event_fixed_month:
                             driver_val = 0.0
-                            if self._is_event_month_rule(posting_month):
+                            if monthly_new_hire_fixed_month or self._is_event_month_rule(posting_month):
                                 driver_val += self._new_hire_driver_delta(
                                     cc["code"], period, driver_type, rule
                                 )

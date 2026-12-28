@@ -32,6 +32,7 @@ from src.ui.uniform_policy_dialog import (
 )
 from src.ui import window_layout
 from src.universal_app import MPManagerApp
+from tests.gui_source import GUI_SOURCE_FILES
 
 
 _GEOM_RE = re.compile(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$")
@@ -702,7 +703,7 @@ def test_universal_app_dialogs_fit_work_area_and_pin_actions(monkeypatch, tmp_pa
 
         # Run history: vertical + horizontal scrollbars attached, stretch=False, bottom action visible.
         with (
-            patch("src.universal_app.filter_runs", return_value=[]),
+            patch("src.ui.run_history_window.filter_runs", return_value=[]),
             patch("src.universal_app.threading.Thread") as mock_thread,
         ):
             mock_thread.return_value.start = lambda: None
@@ -764,7 +765,7 @@ def test_mousewheel_normalization_skips_self_scrolling_children_and_avoids_bind_
         root.destroy()
 
     for rel in (
-        "src/universal_app.py",
+        *GUI_SOURCE_FILES,
         "src/ui/window_layout.py",
         "src/ui/uniform_policy_dialog.py",
         "src/ui/fiscal_year_update_dialog.py",

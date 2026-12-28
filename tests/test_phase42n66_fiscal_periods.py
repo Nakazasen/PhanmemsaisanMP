@@ -7,6 +7,7 @@ from src.parsers.fixed_assets import HEADER_ALIASES, LEGACY_COLUMN_MAP
 from src.parsers.manual_headcount import get_required_headcount_periods, validate_manual_headcount_rows, validate_manual_bus_headcount_rows
 from src.utils.fiscal_periods import fiscal_baseline_period, fiscal_month_labels, fiscal_period_for_month, fiscal_periods
 from src.utils.excel_helpers import get_fy_months, get_month_mapping
+from tests.gui_source import read_gui_source
 
 
 def test_fiscal_period_helper_examples():
@@ -111,6 +112,6 @@ def test_scope_guards_fixed_assets_and_canonical_writer_unchanged():
 
 
 def test_no_forbidden_manual_fiscal_calendar_concat():
-    text = Path("src/universal_app.py").read_text(encoding="utf-8") + Path("src/parsers/manual_headcount.py").read_text(encoding="utf-8")
+    text = read_gui_source() + Path("src/parsers/manual_headcount.py").read_text(encoding="utf-8")
     assert "{fiscal_year}{" not in text
     assert 'f"{fy}{' not in text

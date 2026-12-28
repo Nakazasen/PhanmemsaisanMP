@@ -55,13 +55,17 @@ class MojibakeIssue:
     excerpt: str
 
 
+# Machine-made Excel dumps: they reproduce the odd bytes of their source workbook.
+GENERATED_PREFIXES = ("graphify-out/converted/",)
+
+
 def tracked_text_paths(root: Path) -> list[Path]:
     output = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=root
     ).decode("utf-8")
     paths: list[Path] = []
     for name in output.split("\0"):
-        if not name or Path(name).suffix.casefold() not in TEXT_SUFFIXES:
+        if not name or name.startswith(GENERATED_PREFIXES) or Path(name).suffix.casefold() not in TEXT_SUFFIXES:
             continue
         path = root / name
         if path.exists():

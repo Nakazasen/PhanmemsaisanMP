@@ -52,6 +52,10 @@ TransportFunc = Callable[[str, dict[str, str], bytes, float], tuple[int, dict[st
 LOGGER = logging.getLogger(__name__)
 MAX_RESPONSE_BYTES = 64 * 1024  # 64 KB max response size (Flow A cagent-guidance/v1)
 MAX_CHAT_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB max response size (Flow B chat prediction)
+# Same budget AIOS WorkLens measured for this endpoint. The server ignores a
+# separate "history" field, so earlier turns are embedded in the question.
+MAX_CHAT_HISTORY_TURNS = 12
+MAX_CHAT_HISTORY_CHARS = 14_000
 
 
 class CagentHttpClient:
@@ -403,7 +407,7 @@ def _clean_cagent_text(raw: str) -> str:
                     if extracted:
                         return extracted
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _clean_cagent_text", exc_info=True)
 
     # 2. Khối ```json { ... } ``` kèm văn bản hoặc bọc trọn gói
     json_block_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```\s*(.*)", text, re.DOTALL)
@@ -419,7 +423,7 @@ def _clean_cagent_text(raw: str) -> str:
                 if extracted:
                     return extracted
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _clean_cagent_text", exc_info=True)
 
     # 3. Toàn bộ text là một JSON object
     if text.startswith("{") and text.endswith("}"):
@@ -430,9 +434,29 @@ def _clean_cagent_text(raw: str) -> str:
                 if extracted:
                     return extracted
         except Exception:
-            pass
+            LOGGER.debug("Ignored error in _clean_cagent_text", exc_info=True)
 
     return text
+
+
+def _format_chat_history(history: list[dict[str, str]] | None) -> str:
+    """Render the newest turns, oldest first, within the shared turn and character budget."""
+    lines: list[str] = []
+    remaining = MAX_CHAT_HISTORY_CHARS
+    for turn in reversed((history or [])[-MAX_CHAT_HISTORY_TURNS:]):
+        content = str(turn.get("content") or "").strip()
+        if not content:
+            continue
+        if len(content) > remaining:
+            if lines:
+                break
+            content = content[:remaining]
+        remaining -= len(content)
+        role_label = "Người dùng" if turn.get("role") == "user" else "Trợ lý AI"
+        lines.append(f"{role_label}: {content}")
+    if not lines:
+        return ""
+    return "Lịch sử cuộc trò chuyện trước đó:\n" + "\n".join(reversed(lines))
 
 
 def request_cagent_chat_guidance(
@@ -448,7 +472,7 @@ def request_cagent_chat_guidance(
     session_file: Path | str | None = None,
     retry_backoff_seconds: float = 0.25,
 ) -> CagentGuidanceResult:
-    """Send an authenticated question with context/history to the KDTVN C-Agent Prediction API."""
+    """Send an authenticated question with context/history to the internal C-Agent Prediction API."""
     cleaned_question = str(question or "").strip()
     if not cleaned_question:
         return CagentGuidanceResult(
@@ -460,16 +484,7 @@ def request_cagent_chat_guidance(
     language_name = {"vi": "Tiếng Việt", "ja": "日本語", "en": "English"}.get(language, "Tiếng Việt")
     context_str = str(local_context or "").strip()
 
-    history_context = ""
-    if history:
-        history_lines = []
-        for turn in history[-6:]:
-            role_label = "Người dùng" if turn.get("role") == "user" else "Trợ lý AI"
-            content = str(turn.get("content") or "").strip()
-            if content:
-                history_lines.append(f"{role_label}: {content[:350]}")
-        if history_lines:
-            history_context = "Lịch sử cuộc trò chuyện trước đó:\n" + "\n".join(history_lines)
+    history_context = _format_chat_history(history)
 
     prompt_parts = [
         "Định nghĩa hệ thống & thuật ngữ nghiệp vụ MP2027:\n"
@@ -540,11 +555,11 @@ def request_cagent_chat_guidance(
             auth_state=state,
         )
 
-    def _failed() -> CagentGuidanceResult:
+    def _failed(reason_key: str = "operations_assistant_ai_failed", **params: Any) -> CagentGuidanceResult:
         return CagentGuidanceResult(
             status="failed",
             provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_failed", language),
+            limitation=translate_for_language(reason_key, language, **params),
             request_started_at=start_time,
         )
 
@@ -552,7 +567,7 @@ def request_cagent_chat_guidance(
         return CagentGuidanceResult(
             status="timed_out",
             provider_label="C-Agent (KDTVN AI)",
-            limitation=translate_for_language("operations_assistant_ai_timed_out", language),
+            limitation=translate_for_language("cagent_error_timeout", language, seconds=int(eff_timeout)),
             request_started_at=start_time,
         )
 
@@ -623,7 +638,7 @@ def request_cagent_chat_guidance(
                     time.sleep(backoff)
                 continue
             LOGGER.warning("C-Agent chat prediction HTTP %s: %s", code, mask_secrets(str(err), used_secrets))
-            return _failed()
+            return _failed("cagent_error_busy", code=code) if code >= 500 else _failed()
         except urllib.error.URLError as err:
             if isinstance(getattr(err, "reason", None), (socket.timeout, TimeoutError)):
                 return _timed_out()
@@ -633,7 +648,7 @@ def request_cagent_chat_guidance(
                     time.sleep(backoff)
                 continue
             LOGGER.warning("C-Agent chat prediction URLError: %s", mask_secrets(str(err), used_secrets))
-            return _failed()
+            return _failed("cagent_error_network")
         except (ConnectionResetError, http.client.RemoteDisconnected, BrokenPipeError, ConnectionAbortedError) as err:
             if not did_transport_retry:
                 did_transport_retry = True
@@ -641,7 +656,7 @@ def request_cagent_chat_guidance(
                     time.sleep(backoff)
                 continue
             LOGGER.warning("C-Agent chat prediction connection error: %s", mask_secrets(str(err), used_secrets))
-            return _failed()
+            return _failed("cagent_error_network")
         except Exception as err:
             LOGGER.warning("C-Agent chat prediction unexpected error: %s", mask_secrets(str(err), used_secrets))
             return _failed()
@@ -663,6 +678,9 @@ def request_cagent_chat_guidance(
             continue
         break
 
+    if status_code >= 500:
+        LOGGER.warning("C-Agent chat prediction HTTP %s", status_code)
+        return _failed("cagent_error_busy", code=status_code)
     if status_code != 200 or not resp_bytes:
         return _failed()
 

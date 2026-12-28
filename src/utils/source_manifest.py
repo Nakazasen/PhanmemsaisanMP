@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import csv
 from functools import lru_cache
 from hashlib import sha256
@@ -12,6 +13,8 @@ import re
 import unicodedata
 
 import openpyxl
+
+LOGGER = logging.getLogger(__name__)
 
 
 MANIFEST_FILENAME = "source_file_order.csv"
@@ -442,7 +445,7 @@ def _inspect_source_signature_cached(path_text: str, size: int, mtime_ns: int) -
                     matches.discard("allocation_rules")
                     matches.add("ga")
             except Exception:
-                pass
+                LOGGER.warning("Ignored error in _inspect_source_signature_cached", exc_info=True)
         matches = tuple(sorted(matches))
     finally:
         workbook.close()

@@ -7,7 +7,7 @@ import pytest
 
 from src.db.schema import create_schema
 from src.parsers.manual_headcount import parse_manual_headcount
-from src.universal_app import validate_headcount_save_period_rows
+from src.ui.headcount_validation import validate_headcount_save_period_rows
 from src.parsers.manual_headcount import get_required_headcount_periods, validate_manual_headcount_rows
 
 HEADER = ["cc_code", "period", "headcount_staff", "headcount_worker", "headcount_male", "headcount_female", "description"]

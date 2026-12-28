@@ -8,13 +8,13 @@ from __future__ import annotations
 
 import csv
 from pathlib import Path
-from typing import Any
 
 from openpyxl import load_workbook
 
 from src.audit.exchange_rate_audit import normalize_exchange_rate_formula
 from src.engine.column_s_normalizer import cell_has_month_cost, normalize_output_description_column_s
 from src.utils.excel_helpers import read_exchange_rate_from_form
+from src.utils.text_and_hash import cell_text as _norm
 
 SHEET_NAME = "内訳ﾘｽﾄ(4～3月)"
 TARGET_ACCOUNT = "5005026371"
@@ -29,12 +29,6 @@ MONTH_SAMPLE_COLUMNS = {
     "month_F_sample": 6,
     "month_Q_sample": 17,
 }
-
-
-def _norm(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(value).strip()
 
 
 def _business_row_present(ws, row: int) -> bool:

@@ -7,8 +7,8 @@ năm tài chính được chọn hay không?
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
-from hashlib import sha256
 from pathlib import Path
 from functools import lru_cache
 import os
@@ -37,6 +37,9 @@ from src.utils.template_resolver import (
     resolve_master_template_file,
     scan_template_directory,
 )
+from src.utils.text_and_hash import sha256_file
+
+LOGGER = logging.getLogger(__name__)
 
 
 SOURCE_CATEGORIES = (
@@ -460,6 +463,7 @@ def _legacy_uniform_policy_path(root: Path) -> Path | None:
                 if _is_uniform_policy(path):
                     return path
             except Exception:
+                LOGGER.warning("Ignored error in _legacy_uniform_policy_path", exc_info=True)
                 continue
     return None
 
@@ -550,7 +554,7 @@ def resolve_uniform_policy_path(
             if shared_candidate.is_file() and _is_uniform_policy(shared_candidate):
                 return str(shared_candidate.resolve())
         except Exception:
-            pass
+            LOGGER.warning("Ignored error in resolve_uniform_policy_path", exc_info=True)
     annual_dir = root / "raw" / f"FY{fiscal_year}"
     candidates = []
     if annual_dir.is_dir():
@@ -1717,11 +1721,3 @@ def preflight_fiscal_run(
         sources,
         _preflight_checks(context, sources, issues),
     )
-
-
-def sha256_file(path: str | os.PathLike[str]) -> str:
-    digest = sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()

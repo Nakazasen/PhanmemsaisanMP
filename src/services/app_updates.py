@@ -8,6 +8,7 @@ trước khi kích hoạt.
 
 from __future__ import annotations
 
+import logging
 import ctypes
 import hashlib
 import json
@@ -34,6 +35,8 @@ from src.services.update_security import (
     validate_manifest,
     verify_manifest_files,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 DELTA_META_FILENAME = "delta_meta.json"
@@ -106,11 +109,11 @@ def _acquire_install_root_mutex(
             try:
                 kernel32.ReleaseMutex(handle)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _acquire_install_root_mutex", exc_info=True)
             try:
                 kernel32.CloseHandle(handle)
             except Exception:
-                pass
+                LOGGER.debug("Ignored error in _acquire_install_root_mutex", exc_info=True)
         if lock_file is not None:
             try:
                 lock_file.unlink(missing_ok=True)

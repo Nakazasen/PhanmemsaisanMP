@@ -250,7 +250,7 @@ def validate_source_provenance_freshness(repo_root: Path | None = None) -> list[
     catalog_path = root / _CATALOG_RELATIVE_PATH
     drift_errors: list[str] = []
 
-    file_hashes: dict[str, str] = {}
+    file_hashes: dict[str, frozenset[str]] = {}
     file_contents: dict[str, str] = {}
     try:
         discovery_classifications = _discovery_classifications(root)
@@ -305,14 +305,14 @@ def validate_source_provenance_freshness(repo_root: Path | None = None) -> list[
             return
         if src_rel not in file_hashes:
             raw_bytes = src_file.read_bytes().replace(b"\r\n", b"\n")
-            file_hashes[src_rel] = hashlib.sha256(raw_bytes).hexdigest()
+            file_hashes[src_rel] = source_text_hashes(raw_bytes)
             try:
                 file_contents[src_rel] = raw_bytes.decode("utf-8")
             except Exception:
                 file_contents[src_rel] = raw_bytes.decode("utf-8", errors="ignore")
-        if file_hashes[src_rel] != expected_sha:
+        if expected_sha not in file_hashes[src_rel]:
             drift_errors.append(
-                f"{context_label}: hash mismatch for {src_rel} (recorded {expected_sha[:8]} != current {file_hashes[src_rel][:8]})"
+                f"{context_label}: hash mismatch for {src_rel} (recorded {expected_sha[:8]}; document content changed)"
             )
         if sec and sec not in file_contents[src_rel]:
             drift_errors.append(
@@ -478,6 +478,18 @@ def validate_source_provenance_freshness(repo_root: Path | None = None) -> list[
             drift_errors.append(f"Cannot check discovery inventory coverage: {exc}")
 
     return drift_errors
+
+
+def source_text_hashes(raw_bytes: bytes) -> frozenset[str]:
+    """Hash a text source under both line endings.
+
+    Git may check the same document out with LF or CRLF, so recorded provenance
+    must match on content alone.
+    """
+    lf_bytes = raw_bytes.replace(b"\r\n", b"\n")
+    return frozenset(
+        hashlib.sha256(variant).hexdigest() for variant in (lf_bytes, lf_bytes.replace(b"\n", b"\r\n"))
+    )
 
 
 def compute_source_hash(repo_root: Path | None = None) -> str:

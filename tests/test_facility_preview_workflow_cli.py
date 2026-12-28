@@ -4,13 +4,14 @@ import pytest
 
 import scripts.run_e2e as run_e2e
 from src.services.fiscal_run import RunPreflightReport
+from tests.raw_samples import raw_sample
 
 
 def test_default_cli_or_export_behavior_unchanged():
     text = Path("scripts/run_e2e.py").read_text(encoding="utf-8")
 
-    assert "builder.export_to_template(template_path, out_path, cc_code=target_cc)" in text
-    assert "builder.export_to_template(template_path, out_path, cc_code=cc)" in text
+    assert "builder.export_to_template(cc_template_path, out_path, cc_code=target_cc)" in text
+    assert "builder.export_to_template(cc_template_path, out_path, cc_code=cc)" in text
     assert "facility_file_order_preview: bool = False" in text
 
 
@@ -96,7 +97,7 @@ def test_facility_preview_flag_creates_preview_workbook(monkeypatch, tmp_path):
     monkeypatch.setattr(run_e2e, "create_schema", fake_noop)
     monkeypatch.setattr(run_e2e, "init_sys_params", fake_noop)
     monkeypatch.setattr(run_e2e, "load_all", fake_noop)
-    monkeypatch.setattr(run_e2e, "describe_manifest", lambda source_dir: [])
+    monkeypatch.setattr(run_e2e, "describe_manifest", lambda *args, **kwargs: [])
     monkeypatch.setattr(run_e2e, "parse_facility", lambda *args, **kwargs: {})
     monkeypatch.setattr(run_e2e, "parse_fixed_assets", lambda *args, **kwargs: {})
     monkeypatch.setattr(run_e2e, "parse_it_simulation", lambda *args, **kwargs: {})
@@ -117,7 +118,7 @@ def test_facility_preview_flag_creates_preview_workbook(monkeypatch, tmp_path):
         lambda **kwargs: calls.append(("preview", kwargs)) or Path(kwargs["output_path"]),
     )
 
-    ok, _ = run_e2e.run_universal_pipeline(
+    ok, message = run_e2e.run_universal_pipeline(
         fiscal_year=2027,
         template_path="FORM.xlsx",
         source_dir="raw",
@@ -128,7 +129,7 @@ def test_facility_preview_flag_creates_preview_workbook(monkeypatch, tmp_path):
         mp_saisan_complete_v1=False,
     )
 
-    assert ok
+    assert ok, message
     assert any(call[0] == "export" for call in calls)
     preview_call = [call for call in calls if call[0] == "preview"][0][1]
     assert preview_call["output_path"] == str(output)
@@ -152,7 +153,7 @@ def test_facility_preview_flag_requires_explicit_opt_in(monkeypatch, tmp_path):
 @pytest.mark.requires_raw_excel
 def test_facility_preview_does_not_modify_template_or_source():
     template = Path("FORM.xlsx")
-    source = Path("raw/施設課　MPFY2027.xlsx")
+    source = raw_sample("施設課　MPFY2027.xlsx")
 
     before_template_mtime = template.stat().st_mtime_ns
     before_source_mtime = source.stat().st_mtime_ns

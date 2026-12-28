@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import re
 import openpyxl
 
 from src.utils.excel_helpers import find_hub_sheet_name, normalize_cc_code
+
+LOGGER = logging.getLogger(__name__)
 
 LEGACY_OUTPUT_PREFIX = "MP_CC_"
 _LEGACY_OUTPUT_RE = re.compile(r"^MP_CC_([^\\/]+)\.xlsx$", re.IGNORECASE)
@@ -69,7 +72,7 @@ def read_workbook_cc_code(
             if code:
                 return code
     except Exception:
-        pass
+        LOGGER.warning("Ignored error in read_workbook_cc_code", exc_info=True)
     if fallback_filename:
         return filename_legacy_cc_code(candidate)
     return None
