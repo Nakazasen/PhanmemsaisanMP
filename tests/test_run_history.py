@@ -188,7 +188,12 @@ def test_publish_reports_actionable_error_for_a_persistent_output_lock(tmp_path,
             raise PermissionError(5, "simulated persistent Windows lock", str(path))
         return real_rename(path, target)
 
+    def locked_file(source, target):
+        raise PermissionError(13, "simulated open workbook", str(source))
+
     monkeypatch.setattr(Path, "rename", persistent_lock)
+    # Thư mục bị giữ thì chuyển sang thay từng tệp; tệp cần ghi cũng bị khóa thì mới báo lỗi.
+    monkeypatch.setattr(run_history_module.os, "rename", locked_file)
     monkeypatch.setattr(run_history_module.time, "sleep", lambda _seconds: None)
 
     try:

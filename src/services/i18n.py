@@ -646,6 +646,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "pipeline_cc_failed": "Trung tâm chi phí {label} thất bại: {error}",
         "pipeline_scope_done": "Hoàn tất {index}/{total}: {label}",
         "pipeline_batch_published": "Đã công bố nguyên tử toàn bộ loạt Trung tâm chi phí.",
+        "err_output_files_locked": "Chưa lưu được kết quả vì tệp sau đang được mở (Windows đang khóa):\n{files}\n\nCách xử lý: Đóng tệp này trong Excel. Kết quả cũ vẫn được giữ nguyên.",
+        "err_output_folder_locked": "Chưa lưu được kết quả vì Windows đang khóa thư mục kết quả:\n{folder}\n\nCách xử lý: Đóng các tệp Excel và cửa sổ File Explorer đang mở thư mục này. Kết quả cũ vẫn được giữ nguyên.",
+        "output_locked_title": "Tệp kết quả đang mở",
+        "output_locked_retry_prompt": "Đóng xong, bấm “Thử lại” (Retry) để lưu ngay, không phải tính lại từ đầu.",
         # Comprehensive Error & Troubleshooting Keys
         "err_select_at_least_one_cc": "Hãy chọn ít nhất một Trung tâm chi phí.",
         "err_general_prefix": "Đã xảy ra lỗi khi chạy chương trình:\n{text}",
@@ -1489,6 +1493,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "pipeline_cc_failed": "コストセンター {label} の処理に失敗しました: {error}",
         "pipeline_scope_done": "完了 {index}/{total}: {label}",
         "pipeline_batch_published": "全コストセンターの一括公開を安全に完了しました。",
+        "err_output_files_locked": "次のファイルが開かれているため（Windowsがロック中）、結果を保存できませんでした:\n{files}\n\n対処方法: Excelでこのファイルを閉じてください。以前の結果はそのまま残っています。",
+        "err_output_folder_locked": "Windowsが結果フォルダーをロックしているため、結果を保存できませんでした:\n{folder}\n\n対処方法: このフォルダーを開いているExcelファイルとエクスプローラーを閉じてください。以前の結果はそのまま残っています。",
+        "output_locked_title": "結果ファイルが開かれています",
+        "output_locked_retry_prompt": "閉じた後に「再試行」を押すと、再計算せずにすぐ保存できます。",
         # Comprehensive Error & Troubleshooting Keys
         "err_select_at_least_one_cc": "少なくとも1つのコストセンターを選択してください。",
         "err_general_prefix": "プログラム実行中にエラーが発生しました:\n{text}",
@@ -2332,6 +2340,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "pipeline_cc_failed": "Cost Center {label} failed: {error}",
         "pipeline_scope_done": "Completed {index}/{total}: {label}",
         "pipeline_batch_published": "Atomically published all selected Cost Center outputs.",
+        "err_output_files_locked": "The result could not be saved because these files are open (locked by Windows):\n{files}\n\nAction: Close them in Excel. The previous result is unchanged.",
+        "err_output_folder_locked": "The result could not be saved because Windows is locking the result folder:\n{folder}\n\nAction: Close Excel files and File Explorer windows using this folder. The previous result is unchanged.",
+        "output_locked_title": "Result file is open",
+        "output_locked_retry_prompt": "After closing it, press Retry to save now without recalculating.",
         # Comprehensive Error & Troubleshooting Keys
         "err_select_at_least_one_cc": "Please select at least one Cost Center.",
         "err_general_prefix": "An error occurred while running the program:\n{text}",

@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 from uuid import uuid4
 
-from src.services.run_history import _remove_tree_with_retry, _rename_with_retry
+from src.services.run_history import _remove_tree_with_retry, _rename_with_retry, install_snapshot
 from src.utils.excel_helpers import normalize_cc_code
 from src.utils.template_resolver import map_output_workbooks_by_cc
 
@@ -60,12 +60,10 @@ def publish_selected_cc_batch(
     token = uuid4().hex
     prepared = destination.parent / f".{destination.name}.{token}.batch-publishing"
     backup = destination.parent / f".{destination.name}.{token}.batch-backup"
-    moved_current = False
-    published = False
     publication_complete = False
     try:
         if destination.exists():
-            shutil.copytree(destination, prepared, ignore=shutil.ignore_patterns("BAO_CAO_KIEM_TRA"))
+            shutil.copytree(destination, prepared, ignore=shutil.ignore_patterns("BAO_CAO_KIEM_TRA", "~$*"))
         else:
             prepared.mkdir()
         existing_by_cc: dict[str, Path] = {}
@@ -81,18 +79,8 @@ def publish_selected_cc_batch(
         staged_reports = source / "BAO_CAO_KIEM_TRA"
         if staged_reports.is_dir():
             shutil.copytree(staged_reports, prepared / "BAO_CAO_KIEM_TRA")
-        if destination.exists():
-            _rename_with_retry(destination, backup)
-            moved_current = True
-        _rename_with_retry(prepared, destination)
-        published = True
+        install_snapshot(prepared, destination, backup)
         publication_complete = True
-    except Exception:
-        if published and destination.exists():
-            _remove_tree_with_retry(destination)
-        if moved_current and backup.exists():
-            _rename_with_retry(backup, destination)
-        raise
     finally:
         if prepared.exists():
             _remove_tree_with_retry(prepared)

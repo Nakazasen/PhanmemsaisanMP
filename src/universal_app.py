@@ -185,6 +185,7 @@ from src.services.operations_ai_provider import CagentProviderPolicy, load_cagen
 from src.ui.operations_assistant import OperationsBusinessChatDialog
 from src.services.template_confirmation import inspect_form
 from src.services.batch_publication import publish_selected_cc_batch
+from src.services.run_history import OutputPublicationLockedError
 from src.parsers.manual_event_drivers import ensure_manual_event_drivers_template
 from src.parsers.manual_headcount import (
     BUS_DRIVER_COLUMNS,
@@ -423,6 +424,16 @@ def _friendly_error_message(error) -> str:
     text = str(error or "").strip()
     lower_text = text.lower()
     external_template = _external_template_path()
+
+    if isinstance(error, OutputPublicationLockedError):
+        if error.locked_files:
+            return t(
+                "err_output_files_locked",
+                files="\n".join(f"• {name}" for name in error.locked_files),
+            )
+        return t("err_output_folder_locked", folder=error.source_path)
+    if "windows đang khóa" in lower_text:
+        return text
 
     if "chưa có tổng số người tháng" in lower_text or "missing total headcount for month" in lower_text:
         issue_lines = [
@@ -3554,11 +3565,20 @@ class MPManagerApp(
                 self.log(t("pipeline_scope_done", index=index, total=total, label=label))
             if selected_batch:
                 assert staged_output_root is not None
-                final_result = publish_selected_cc_batch(
-                    self._project_paths(fiscal_year).output_dir,
-                    staged_output_root,
-                    tuple(str(target_cc) for target_cc in target_ccs),
-                )
+                while True:
+                    try:
+                        final_result = publish_selected_cc_batch(
+                            self._project_paths(fiscal_year).output_dir,
+                            staged_output_root,
+                            tuple(str(target_cc) for target_cc in target_ccs),
+                        )
+                        break
+                    except OutputPublicationLockedError as exc:
+                        # Phần tính đã xong; chỉ cần đóng tệp rồi lưu lại.
+                        self.log(_friendly_error_message(exc))
+                        if not self._ask_retry_publication(exc):
+                            exc.user_notified = True
+                            raise
                 self.log(t("pipeline_batch_published"))
             self._run_on_ui_thread(self._finish_pipeline, True, final_result)
         except Exception as exc:
@@ -3567,6 +3587,25 @@ class MPManagerApp(
             self._defer_batch_publication = False
             if staged_output_root:
                 shutil.rmtree(staged_output_root, ignore_errors=True)
+
+    def _ask_retry_publication(self, error: OutputPublicationLockedError) -> bool:
+        """Hỏi trên luồng giao diện xem có lưu lại không; luồng tính toán chờ câu trả lời."""
+        answer: queue.Queue[bool] = queue.Queue(maxsize=1)
+
+        def ask() -> None:
+            retry = False
+            try:
+                retry = bool(
+                    messagebox.askretrycancel(
+                        t("output_locked_title"),
+                        f"{_friendly_error_message(error)}\n\n{t('output_locked_retry_prompt')}",
+                    )
+                )
+            finally:
+                answer.put(retry)
+
+        self._run_on_ui_thread(ask)
+        return answer.get()
 
     def _pipeline_subprocess_command(
         self,
@@ -3802,7 +3841,7 @@ class MPManagerApp(
             self.log(t("pipeline_failed_log", message=message))
             if recovery:
                 self._open_baseline_recovery_dialog(*recovery)
-            else:
+            elif not getattr(result, "user_notified", False):
                 messagebox.showerror(t("pipeline_failed_title"), message)
         self._set_pipeline_ui_busy(False)
         # Source paths may have changed while the subprocess was running; do

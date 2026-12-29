@@ -5,11 +5,13 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
+import filecmp
 import json
+import os
 import shutil
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Callable
 
 from src.services.fiscal_run import FiscalRunContext, sha256_file
 
@@ -25,12 +27,26 @@ RUN_STATUS_LEGACY_FY2027 = "LEGACY_FY2027"
 class OutputPublicationLockedError(PermissionError):
     """Raised when Windows keeps an output path locked during publication."""
 
-    def __init__(self, source: Path, destination: Path) -> None:
+    def __init__(
+        self,
+        source: Path,
+        destination: Path,
+        locked_files: tuple[str, ...] = (),
+    ) -> None:
         self.source_path = str(source)
         self.destination_path = str(destination)
+        self.locked_files = tuple(locked_files)
+        # Giao diện đặt cờ này khi đã hỏi người dùng, để không báo lỗi hai lần.
+        self.user_notified = False
         super().__init__(
             13,
             (
+                "Không thể lưu kết quả vì Windows đang khóa tệp: "
+                f"{', '.join(self.locked_files)}. Hãy đóng tệp này trong Excel rồi chạy lại. "
+                f"Kết quả cũ vẫn được giữ nguyên. Thư mục kết quả: {source}"
+            )
+            if self.locked_files
+            else (
                 "Không thể cập nhật thư mục kết quả vì Windows đang khóa tệp hoặc "
                 "thư mục bên trong. Hãy đóng các tệp Excel, cửa sổ File Explorer "
                 "và terminal đang mở tại thư mục kết quả, sau đó chạy lại. "
@@ -76,6 +92,154 @@ def _rename_with_retry(
                 raise OutputPublicationLockedError(source, destination) from exc
             time.sleep(delay)
             delay = min(delay * 2, 1.0)
+
+
+def _is_excel_owner_file(name: str) -> bool:
+    """``~$tên.xlsx`` là tệp đánh dấu Excel đang mở, không phải kết quả."""
+    return name.startswith("~$")
+
+
+def _snapshot_files(root: Path) -> set[Path]:
+    return {
+        item.relative_to(root)
+        for item in root.rglob("*")
+        if item.is_file() and not _is_excel_owner_file(item.name)
+    }
+
+
+def _locked_files(paths: list[Path], *, attempts: int = 5, initial_delay: float = 0.1) -> list[Path]:
+    """Return files that Windows still refuses to replace after short retries.
+
+    Renaming a file to itself changes nothing but needs the same access as
+    replacing it, so every blocking file is known before any file is touched.
+    """
+    pending = list(paths)
+    delay = initial_delay
+    for attempt in range(attempts):
+        still_locked = []
+        for path in pending:
+            try:
+                os.rename(path, path)
+            except PermissionError:
+                still_locked.append(path)
+        pending = still_locked
+        if not pending or attempt == attempts - 1:
+            break
+        time.sleep(delay)
+        delay = min(delay * 2, 1.0)
+    return pending
+
+
+def _install_files_in_place(
+    prepared: Path,
+    destination: Path,
+    backup: Path,
+    after_backup: Callable[[], None],
+) -> Callable[[], None]:
+    """Replace only the files that differ, keeping the directory itself in place."""
+    new_files = _snapshot_files(prepared)
+    current_files = _snapshot_files(destination)
+    changed = sorted(
+        item
+        for item in new_files
+        if item not in current_files
+        or not filecmp.cmp(prepared / item, destination / item, shallow=False)
+    )
+    replaced = [item for item in changed if item in current_files]
+    removed = sorted(current_files - new_files)
+    touched = replaced + removed
+
+    locked = _locked_files([destination / item for item in touched])
+    if locked:
+        raise OutputPublicationLockedError(
+            destination,
+            backup,
+            tuple(str(path.relative_to(destination)) for path in locked),
+        )
+
+    installed: list[Path] = []
+    deleted: list[Path] = []
+
+    def undo() -> None:
+        for item in installed + deleted:
+            if (backup / item).is_file():
+                # Chép rồi thay, để bản sao lưu còn nguyên nếu bước này hỏng.
+                restoring = backup / item.parent / f"{item.name}.restoring"
+                shutil.copy2(backup / item, restoring)
+                os.replace(restoring, destination / item)
+            else:
+                (destination / item).unlink(missing_ok=True)
+        if backup.exists():
+            _remove_tree_with_retry(backup)
+
+    current = destination
+    try:
+        backup.mkdir()
+        for item in touched:
+            (backup / item).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(destination / item, backup / item)
+        after_backup()
+        for item in changed:
+            current = destination / item
+            current.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(prepared / item, current)
+            installed.append(item)
+        for item in removed:
+            current = destination / item
+            current.unlink()
+            deleted.append(item)
+    except PermissionError as exc:
+        undo()
+        raise OutputPublicationLockedError(destination, backup, (current.name,)) from exc
+    except Exception:
+        undo()
+        raise
+
+    for folder in sorted(
+        (item for item in destination.rglob("*") if item.is_dir()), reverse=True
+    ):
+        if not (prepared / folder.relative_to(destination)).is_dir():
+            try:
+                folder.rmdir()
+            except OSError:
+                pass  # Thư mục còn tệp hoặc đang được mở; để lại không ảnh hưởng kết quả.
+    return undo
+
+
+def install_snapshot(
+    prepared: Path,
+    destination: Path,
+    backup: Path,
+    *,
+    after_backup: Callable[[], None] = lambda: None,
+) -> Callable[[], None]:
+    """Make *prepared* the public output and return a function that undoes it.
+
+    The whole directory is swapped when possible. Windows refuses that swap as
+    soon as any program holds anything inside it, even an unrelated workbook,
+    so publication then falls back to replacing just the files that differ.
+    A failure in here always leaves the previous output in place.
+    """
+    if destination.exists():
+        try:
+            _rename_with_retry(destination, backup)
+        except OutputPublicationLockedError:
+            return _install_files_in_place(prepared, destination, backup, after_backup)
+    had_previous = backup.exists()
+
+    def undo() -> None:
+        if destination.exists():
+            _remove_tree_with_retry(destination)
+        if had_previous:
+            _rename_with_retry(backup, destination)
+
+    try:
+        after_backup()
+        _rename_with_retry(prepared, destination)
+    except Exception:
+        undo()
+        raise
+    return undo
 
 
 class PipelineStageEvidence:
@@ -371,8 +535,7 @@ def publish_run_output(
     if prepared.exists() or backup.exists():
         raise FileExistsError("Còn thư mục công bố dở dang; cần kiểm tra lịch sử trước khi chạy lại.")
 
-    moved_current = False
-    published = False
+    undo: Callable[[], None] | None = None
     publication_complete = False
     try:
         if mode == "replace" or not destination.exists():
@@ -383,10 +546,10 @@ def publish_run_output(
                 shutil.copytree(
                     destination,
                     prepared,
-                    ignore=shutil.ignore_patterns("BAO_CAO_KIEM_TRA"),
+                    ignore=shutil.ignore_patterns("BAO_CAO_KIEM_TRA", "~$*"),
                 )
             else:
-                shutil.copytree(destination, prepared)
+                shutil.copytree(destination, prepared, ignore=shutil.ignore_patterns("~$*"))
             from src.utils.template_resolver import find_output_workbook_for_cc
 
             prior_target = None
@@ -403,21 +566,18 @@ def publish_run_output(
 
         if failure_injector:
             failure_injector("prepared")
-        if destination.exists():
-            _rename_with_retry(destination, backup)
-            moved_current = True
-        if failure_injector:
-            failure_injector("backed_up")
-        _rename_with_retry(prepared, destination)
-        published = True
+        undo = install_snapshot(
+            prepared,
+            destination,
+            backup,
+            after_backup=lambda: failure_injector("backed_up") if failure_injector else None,
+        )
         if failure_injector:
             failure_injector("published")
         publication_complete = True
     except Exception:
-        if published and destination.exists():
-            _remove_tree_with_retry(destination)
-        if moved_current and backup.exists():
-            _rename_with_retry(backup, destination)
+        if undo is not None:
+            undo()
         raise
     finally:
         if prepared.exists():
