@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import dataclass
+from datetime import datetime
 import logging
 from pathlib import Path
 
@@ -20,7 +21,11 @@ from src.engine.complete_v1_source_order_writer import (
     is_template_formula_cell,
     restore_manual_section_template_formulas,
 )
-from src.engine.output_cost_row_ordering import has_saved_cost_row_order, restore_cost_layout
+from src.engine.output_cost_row_ordering import (
+    OUTPUT_COST_ROW_ORDER_METADATA_SHEET,
+    has_saved_cost_row_order,
+    restore_cost_layout,
+)
 
 
 MANUAL_SPECIAL_COST_METADATA_SHEET = "_mp2027_manual_cost_meta"
@@ -30,6 +35,8 @@ COMMON_COST_START_ROW = helpers.FORM_SHARED_COST_START_ROW
 MANUAL_SPECIAL_COST_SEPARATOR = "CHI PHÍ RIÊNG - NHẬP THỦ CÔNG"
 FIRST_COST_COLUMN = 1
 LAST_COST_COLUMN = 20  # A:T, including account, visible months and note.
+MONEY_COLUMNS = range(6, 18)  # F:Q, April to March.
+LABEL_COLUMN = 3
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +71,20 @@ class _ManualSectionSnapshot:
     sheet_name: str
     cc_code: str
     rows: tuple[_RowSnapshot, ...]
+
+
+@dataclass(frozen=True)
+class SavedManualRows:
+    """Hand-typed money rows that the next run would copy from an old result."""
+
+    cc_code: str
+    path: Path
+    rows: tuple[int, ...]
+    saved_at: str
+
+
+def _saved_at_text(path: Path) -> str:
+    return datetime.fromtimestamp(path.stat().st_mtime).strftime("%d/%m/%Y %H:%M")
 
 
 def _normalise_cc_code(value: object) -> str:
@@ -202,6 +223,43 @@ def has_saved_manual_special_cost_layout(
         return _read_metadata(workbook, cc_code=normalized_cc) is not None
     finally:
         workbook.close()
+
+
+def _saved_manual_row_numbers(workbook, cc_code: str) -> tuple[object, list[int]]:
+    if OUTPUT_COST_ROW_ORDER_METADATA_SHEET in workbook.sheetnames:
+        # cc_code, sheet_name, row_id, row_kind, signature, sort_order, current_row, ...
+        owned = [
+            row
+            for row in workbook[OUTPUT_COST_ROW_ORDER_METADATA_SHEET].iter_rows(min_row=2, values_only=True)
+            if _normalise_cc_code(row[0]) == cc_code and row[3] == "manual"
+        ]
+        if owned:
+            return workbook[owned[0][1]], [int(row[6]) for row in owned]
+    record = _read_metadata(workbook, cc_code=cc_code)
+    if record is None or record[0] not in workbook.sheetnames:
+        return None, []
+    sheet_name, start_row, end_row = record
+    worksheet = workbook[sheet_name]
+    return worksheet, list(range(start_row, max(end_row, _last_content_row(worksheet, start_row)) + 1))
+
+
+def find_saved_manual_rows(workbook_path: str | Path, cc_code: object) -> SavedManualRows | None:
+    """Describe the hand-typed rows holding money in an old result, if any."""
+    path = Path(workbook_path)
+    normalized_cc = _normalise_cc_code(cc_code)
+    workbook = openpyxl.load_workbook(path, data_only=False)
+    try:
+        worksheet, candidates = _saved_manual_row_numbers(workbook, normalized_cc)
+        rows = tuple(
+            row
+            for row in candidates
+            if any(worksheet.cell(row, column).value not in (None, "") for column in MONEY_COLUMNS)
+        )
+    finally:
+        workbook.close()
+    if not rows:
+        return None
+    return SavedManualRows(normalized_cc, path, rows, _saved_at_text(path))
 
 
 def _snapshot_manual_section(
@@ -379,6 +437,14 @@ def preserve_manual_special_cost_section(
             manual_start_row=manual_start,
             manual_end_row=manual_end,
         )
+        if manual_rows:
+            # Column S is off-screen; say on the visible side where these rows came from.
+            origin = Path(str(source_workbook_path))
+            worksheet.cell(separator_row, LABEL_COLUMN).value = (
+                f"▼ CHI PHÍ RIÊNG (gõ tay): {len(manual_rows)} dòng chép lại từ {origin.name}, "
+                f"lưu {_saved_at_text(origin)}"
+            )
+            worksheet.cell(separator_row, LABEL_COLUMN + 1).value = None
         _write_metadata(
             workbook,
             sheet_name=worksheet.title,

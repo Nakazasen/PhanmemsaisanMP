@@ -681,6 +681,10 @@ USER_GUIDE_TEXT = USER_GUIDE_VI
 USER_GUIDE_TEXT_LATEST = USER_GUIDE_VI
 
 
+# Reading each old result takes about a second, so the prompt covers small runs only.
+MAX_CCS_FOR_MANUAL_ROW_PROMPT = 10
+
+
 class MPManagerApp(
     MainLayoutMixin,
     HeadcountEditorMixin,
@@ -3432,6 +3436,11 @@ class MPManagerApp(
                 if not proceed:
                     return
 
+            keep_manual_rows = self._confirm_saved_manual_rows(paths, selected_ccs)
+            if keep_manual_rows is None:
+                return
+            self._skip_saved_manual_rows = not keep_manual_rows
+
             self._set_pipeline_ui_busy(True)
             self.log(t("pipeline_start_heading"))
             self.log(t("pipeline_template_log", path=template))
@@ -3459,6 +3468,47 @@ class MPManagerApp(
                 self._set_pipeline_ui_busy(False)
                 self._mark_preflight_stale()
             messagebox.showerror(t("input_error_title"), _friendly_error_message(exc))
+
+    def _confirm_saved_manual_rows(self, paths, selected_ccs) -> bool | None:
+        """Ask before hand-typed rows of an old result are copied into the new one.
+
+        Returns True to keep them, False to run without them, None to cancel.
+        """
+        from src.engine.manual_special_cost_sections import find_saved_manual_rows
+        from src.utils.template_resolver import find_output_workbook_for_cc
+
+        if len(selected_ccs) > MAX_CCS_FOR_MANUAL_ROW_PROMPT:
+            self.log(t("saved_manual_rows_not_checked_log", count=len(selected_ccs)))
+            return True
+        template = self.template_path.get().strip()
+        found = []
+        for cc in selected_ccs:
+            workbook = find_output_workbook_for_cc(
+                paths.output_dir, cc, preferred_name=os.path.basename(template)
+            )
+            saved = find_saved_manual_rows(workbook, cc) if workbook is not None else None
+            if saved is not None:
+                found.append(saved)
+        if not found:
+            return True
+        details = "\n".join(
+            t("saved_manual_rows_item", cc=item.cc_code, count=len(item.rows), first=item.rows[0],
+              last=item.rows[-1], file=item.path.name, saved=item.saved_at)
+            for item in found
+        )
+        answer = messagebox.askyesnocancel(
+            t("saved_manual_rows_title"),
+            t("saved_manual_rows_msg", details=details, folder=paths.output_dir),
+        )
+        if answer is False:
+            backup_dir = os.path.join(
+                paths.history_root, "CHI_PHI_RIENG_DA_BO", f"{datetime.now():%Y%m%d_%H%M%S}"
+            )
+            os.makedirs(backup_dir, exist_ok=True)
+            for item in found:
+                shutil.copy2(item.path, os.path.join(backup_dir, item.path.name))
+            self.log(t("saved_manual_rows_backup_log", path=backup_dir))
+        return answer
 
     def _run_pipeline_process(
         self,
@@ -3655,6 +3705,8 @@ class MPManagerApp(
             del cmd[inheritance_index:inheritance_index + 2]
         for cc_code, start_row in manual_special_legacy_starts.items():
             cmd.extend(["--manual-special-legacy-start", f"{cc_code}:{start_row}"])
+        if getattr(self, "_skip_saved_manual_rows", False):
+            cmd.append("--manual-special-skip")
         if approved_uniform:
             cmd.extend(["--uniform-policy", str(approved_uniform)])
         if target_cc:

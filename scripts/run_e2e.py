@@ -152,6 +152,8 @@ def _stage_manual_special_cost_source(
     """Snapshot the published CC workbook before export can replace it."""
     from src.utils.template_resolver import find_output_workbook_for_cc
 
+    if getattr(run_context, "manual_special_skip", False):
+        return None, "new_fiscal_year"
     normalized_cc = str(cc_code).strip()
     legacy_starts = getattr(run_context, "manual_special_legacy_starts", {}) or {}
     has_legacy_start = normalized_cc in legacy_starts
@@ -813,6 +815,7 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
                            manual_input_store: str | None = None,
                            manual_special_inheritance_dir: str | None = None,
                            manual_special_legacy_starts: dict[str, int] | None = None,
+                           manual_special_skip: bool = False,
                            output_dir: str | None = None,
                            simulate_baseline_t3_from_t4: bool = False,
                            audit_exclude_incomplete_staffing: bool = False,
@@ -941,6 +944,7 @@ def run_universal_pipeline(fiscal_year: int, template_path: str, source_dir: str
             manual_input_store=manual_input_store,
             manual_special_inheritance_dir=manual_special_inheritance_dir,
             manual_special_legacy_starts=manual_special_legacy_starts,
+            manual_special_skip=manual_special_skip,
             reference_policy=effective_reference_policy,
             operational_database_path=production_db_path,
             base_dir=effective_base_dir,
@@ -1815,6 +1819,11 @@ def main(argv=None):
         metavar='MA_CC:DONG',
         help='Mốc chi phí riêng cho workbook cũ chưa có dấu mốc; có thể lặp lại.',
     )
+    parser.add_argument(
+        '--manual-special-skip',
+        action='store_true',
+        help='Không chép chi phí riêng gõ tay từ tệp kết quả cũ hoặc FY trước.',
+    )
     parser.add_argument('--output-dir', type=str, default=None)
     parser.add_argument('--run-history-root', type=str, default=None)
     parser.add_argument(
@@ -1950,6 +1959,7 @@ def main(argv=None):
         manual_input_store=args.manual_input_store,
         manual_special_inheritance_dir=args.manual_special_inheritance_dir,
         manual_special_legacy_starts=_parse_manual_special_legacy_starts(args.manual_special_legacy_start),
+        manual_special_skip=args.manual_special_skip,
         output_dir=args.output_dir,
         run_history_root=args.run_history_root,
         preserve_run_history=not args.no_run_history,

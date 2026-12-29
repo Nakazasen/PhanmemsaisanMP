@@ -43,6 +43,10 @@ from src.ui.window_layout import (
 from src.utils.excel_helpers import get_fy_months, normalize_cc_code
 
 
+LOCKABLE_ENTRY_STYLE = "Lockable.TEntry"
+LOCKED_CELL_COLOR = "#d9dee5"
+
+
 class HeadcountEditorMixin:
     def open_headcount_editor(self):
         if self._focus_existing_editor("_legacy_headcount_editor"):
@@ -350,6 +354,10 @@ class HeadcountEditorMixin:
         # notebook.add(fixed, text="Thời gian cố định")
         # notebook.add(overtime, text="Thời gian tăng ca")
         fields=("expat","staff","worker","g6_to_g5","male","female","total","note"); month_vars={p:{f:tk.StringVar() for f in fields} for p in periods}
+        ttk.Style(editor).map(
+            LOCKABLE_ENTRY_STYLE,
+            fieldbackground=[("readonly", LOCKED_CELL_COLOR), ("disabled", LOCKED_CELL_COLOR)],
+        )
         headers=(t("hc_time_header_period"),t("hc_header_expat"),t("hc_header_staff"),t("hc_header_worker"),t("hc_header_g6_to_g5"),"Nam (T12)","Nữ (T12)",t("hc_header_total"),t("hc_header_note"))
         for col,label in enumerate(headers): ttk.Label(people,text=label).grid(row=0,column=col,sticky="w",padx=3)
         def update_total(period):
@@ -360,12 +368,12 @@ class HeadcountEditorMixin:
             label=t("hc_month_label", month=int(period[-2:])) if period in fy_periods else t("hc_baseline_label", period=period)
             ttk.Label(people,text=label).grid(row=row,column=0,sticky="w",padx=3,pady=2)
             for col,key,width in ((1,"expat",9),(2,"staff",11),(3,"worker",11),(4,"g6_to_g5",10),(5,"male",10),(6,"female",10)):
-                entry=ttk.Entry(people,textvariable=month_vars[period][key],width=width); entry.grid(row=row,column=col,padx=3,pady=2)
+                entry=ttk.Entry(people,textvariable=month_vars[period][key],width=width,style=LOCKABLE_ENTRY_STYLE); entry.grid(row=row,column=col,padx=3,pady=2)
                 if key in ("expat","staff","worker") and period in fy_periods: entry.state(["readonly"])
                 if key == "g6_to_g5" and period not in fy_periods: entry.state(["disabled"])
                 if key in ("male","female") and not period.endswith("12"): entry.state(["disabled"])
                 if key in ("expat","staff","worker"): month_vars[period][key].trace_add("write",lambda *_args,p=period:update_total(p))
-            total=ttk.Entry(people,textvariable=month_vars[period]["total"],width=11,state="readonly"); total.grid(row=row,column=7,padx=3)
+            total=ttk.Entry(people,textvariable=month_vars[period]["total"],width=11,state="readonly",style=LOCKABLE_ENTRY_STYLE); total.grid(row=row,column=7,padx=3)
             ttk.Entry(people,textvariable=month_vars[period]["note"],width=42).grid(row=row,column=8,sticky="ew",padx=3)
             if period not in fy_periods:
                 ttk.Label(people,text=t("hc_baseline_hint"),foreground="#8A4B08").grid(row=row,column=9,sticky="w",padx=4)

@@ -406,6 +406,7 @@ class FiscalRunContext:
     manual_input_store: str | None = None
     manual_special_inheritance_dir: str | None = None
     manual_special_legacy_starts: dict[str, int] = field(default_factory=dict)
+    manual_special_skip: bool = False
     ordered_sources: tuple[dict[str, object], ...] = ()
     reference_policy: str = REFERENCE_POLICY_DISABLED
     application_version: str = "unknown"
@@ -586,6 +587,7 @@ def create_fiscal_run_context(
     manual_input_store: str | None = None,
     manual_special_inheritance_dir: str | None = None,
     manual_special_legacy_starts: dict[str, int] | None = None,
+    manual_special_skip: bool = False,
     reference_policy: str | None = None,
     operational_database_path: str | None = None,
     base_dir: str | os.PathLike[str] | None = None,
@@ -676,6 +678,7 @@ def create_fiscal_run_context(
             for cc, row in dict(manual_special_legacy_starts or {}).items()
             if str(cc).strip()
         },
+        manual_special_skip=bool(manual_special_skip),
         reference_policy=resolved_reference_policy,
         application_version=application_version,
         project_root=str(root.resolve()),

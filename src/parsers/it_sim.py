@@ -18,6 +18,9 @@ from src.utils.fiscal_periods import map_system_source_periods
 from src.utils.source_manifest import resolve_manifest_files
 from src.utils.text_and_hash import normalize_match_text as _normalize_text
 
+MIN_VND_PER_USD = 10_000
+MAX_VND_PER_USD = 100_000
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 
 COMPONENT_SHEETS = {
@@ -29,6 +32,7 @@ COMPONENT_SHEETS = {
     "qlik_sense": ("qlik", "sense"),
     "vps": ("vps",),
     "ams": ("ams",),
+    "copilot": ("copilot",),
 }
 
 
@@ -212,6 +216,28 @@ def _summary_account_code_by_cc(records: list[dict[str, object]]) -> dict[int, i
     }
 
 
+def _sheet_usd_rate(df: pd.DataFrame, header_row: int, amount_vnd_col: int | None) -> float:
+    """Return the VND/USD rate printed beside the table heading, or 0 when absent."""
+    if amount_vnd_col is None:
+        return 0.0
+    for row_index in range(header_row + 1):
+        for value in df.iloc[row_index, amount_vnd_col + 1:].tolist():
+            number = safe_float(value)
+            if MIN_VND_PER_USD <= number <= MAX_VND_PER_USD:
+                return number
+    return 0.0
+
+
+def _split_total_by_price(
+    price_counts: dict[float, float], total_usd: float
+) -> list[dict[str, float]] | None:
+    """Rebuild a merged total as ``count * price`` only when the listed prices add up to it."""
+    listed_total = sum(price * count for price, count in price_counts.items())
+    if not price_counts or abs(listed_total - total_usd) > 0.01:
+        return None
+    return [{"quantity": count, "unit_price_usd": price} for price, count in price_counts.items()]
+
+
 def _parse_component_sheet(
     df: pd.DataFrame,
 ) -> tuple[dict[int, dict[str, float]], dict[int, list[dict[str, float]]]]:
@@ -236,6 +262,7 @@ def _parse_component_sheet(
         header_row,
         (
             ("課金金額", "vnd"),
+            ("課金金額", "vnđ"),
             ("按分課金額", "vnd"),
             ("amount", "vnd"),
         ),
@@ -259,6 +286,12 @@ def _parse_component_sheet(
     )
     if cc_col is None:
         return {}, {}
+    row_count_col = next(
+        (index for index, value in enumerate(df.iloc[header_row].tolist()) if _normalize_text(value) == "数"),
+        None,
+    )
+    sheet_rate = _sheet_usd_rate(df, header_row, amount_vnd_col)
+    price_counts: dict[int, dict[float, float]] = defaultdict(lambda: defaultdict(float))
 
     aggregated: dict[int, dict[str, float]] = defaultdict(lambda: {"amount_usd": 0.0, "amount_vnd": 0.0})
     term_map: dict[int, list[dict[str, float]]] = defaultdict(list)
@@ -273,11 +306,23 @@ def _parse_component_sheet(
         unit_price_usd = safe_float(df.iloc[row_index, unit_price_usd_col]) if unit_price_usd_col is not None else 0.0
         usage_count = safe_float(df.iloc[row_index, usage_count_col]) if usage_count_col is not None else 0.0
 
+        if unit_price_usd > 0:
+            # One row per user/licence; the total may be merged onto the first row only.
+            row_count = safe_float(df.iloc[row_index, row_count_col]) if row_count_col is not None else 0.0
+            price_counts[cc_code][unit_price_usd] += row_count or 1.0
+
+        if unit_price_usd_col is None and amount_vnd > 0 and usage_count > 0 and sheet_rate > 0:
+            # Copilot prints a yen price and a rounded USD total; VND carries the exact amount.
+            amount_usd = amount_vnd / sheet_rate
+            unit_price_usd = amount_usd / usage_count
         if unit_price_usd <= 0 and amount_usd > 0 and usage_count > 0:
             unit_price_usd = amount_usd / usage_count
         # Some sheets already contain total USD. Others only expose count + price.
         if amount_usd <= 0 and amount_vnd > 0 and unit_price_usd > 0 and usage_count > 0:
             amount_usd = usage_count * unit_price_usd
+        # AMS has a USD price but no USD total and no count.
+        if amount_usd <= 0 and amount_vnd > 0 and sheet_rate > 0:
+            amount_usd = amount_vnd / sheet_rate
 
         if amount_usd <= 0 and amount_vnd <= 0:
             continue
@@ -294,6 +339,13 @@ def _parse_component_sheet(
                         "unit_price_usd": unit_price_usd,
                     }
                 )
+
+    for cc_code, terms in term_map.items():
+        if all(float(term["quantity"]).is_integer() for term in terms):
+            continue
+        split_terms = _split_total_by_price(price_counts[cc_code], aggregated[cc_code]["amount_usd"])
+        if split_terms:
+            term_map[cc_code] = split_terms
 
     return aggregated, term_map
 

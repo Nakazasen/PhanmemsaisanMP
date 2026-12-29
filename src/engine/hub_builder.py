@@ -64,7 +64,7 @@ FORM_SOURCE_DRIVER_ROWS = {
     "headcount_expat": 24,
     "headcount_local": 25,
 }
-IT_COMPONENT_ORDER = ("vpn", "mail", "r3", "mes", "plm", "qlik_sense", "vps", "ams")
+IT_COMPONENT_ORDER = ("vpn", "mail", "r3", "mes", "plm", "qlik_sense", "vps", "ams", "copilot")
 IT_SYSTEM_ACCOUNT_CODES = {5005246282, 6005146628, 6005146542}
 IT_SYSTEM_ACCOUNT_BY_COST_TYPE = {
     "製造": 5005246282,

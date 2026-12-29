@@ -360,7 +360,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_save": "Lưu",
         "btn_apply": "Áp dụng",
         # Headcount editor V2 labels
-        "hc_v2_instruction": "Số nhân viên, công nhân và tổng người của 12 tháng trong năm tài chính lấy từ kế hoạch phòng ban. Nam/Nữ là dữ liệu bổ sung. Dữ liệu mốc tháng 3 được nhập riêng để tính chi phí tháng 4.",
+        "hc_v2_instruction": "Số nhân viên, công nhân và tổng người của 12 tháng trong năm tài chính lấy từ kế hoạch phòng ban. Nam/Nữ là dữ liệu bổ sung. Dữ liệu mốc tháng 3 được nhập riêng để tính chi phí tháng 4. Ô xám là ô khóa: muốn sửa, hãy sửa tệp kế hoạch của phòng rồi bấm “Cập nhật CSDL”.",
         "hc_v2_cc_label": "Mã CC",
         "hc_v2_no_source": "Chưa có dữ liệu nguồn",
         "hc_v2_bus_frame": "Thông tin xe buýt — nhập riêng, dùng chung cho 12 tháng",
@@ -547,7 +547,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "hc_loading_cc": "Đang tải dữ liệu cho CC {cc}...",
         "hc_load_error": "Không tải được CC {cc}: {error}",
         "hc_has_source_data": "Đã có {count} kỳ nguồn năm tài chính {fy} trong CSDL",
-        "hc_no_source_data": "Chưa có dữ liệu nguồn năm tài chính {fy} cho CC này",
+        "hc_no_source_data": "Chưa có số nhân sự năm tài chính {fy} cho CC này. Hãy nạp tệp 人員・時間計画表 rồi bấm “Cập nhật CSDL”.",
+        "saved_manual_rows_title": "Giữ lại chi phí riêng đã gõ tay?",
+        "saved_manual_rows_msg": "Trong thư mục kết quả đang có tệp cũ chứa các dòng chi phí do người dùng gõ tay (thường bôi vàng). Đây không phải số phần mềm tính.\n\n{details}\n\nThư mục: {folder}\n\n• Có: chép các dòng này sang kết quả mới.\n• Không: kết quả mới không có các dòng này. Tệp cũ được sao lưu trước.\n• Hủy: dừng lại để kiểm tra.",
+        "saved_manual_rows_item": "• Phòng {cc}: {count} dòng có tiền (dòng {first}–{last})\n   Tệp: {file}, lưu {saved}",
+        "saved_manual_rows_backup_log": "Đã sao lưu tệp có chi phí riêng không dùng tới: {path}",
+        "saved_manual_rows_not_checked_log": "Chạy {count} phòng: không hỏi về chi phí riêng gõ tay. Nếu có, các dòng này được giữ lại và ghi rõ tệp nguồn ở dòng CHI PHÍ RIÊNG trong kết quả.",
         # Filter button
         "btn_filter": "Lọc",
         # Data file path (old manual HC editor)
@@ -1215,7 +1220,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_save": "保存",
         "btn_apply": "適用",
         # Headcount editor V2 labels
-        "hc_v2_instruction": "12ヶ月の従業員数・作業者数・合計は部署計画から入力します。男女は補足データです。3月基準値は4月の費用計算に使用されます。",
+        "hc_v2_instruction": "12ヶ月の従業員数・作業者数・合計は部署計画から入力します。男女は補足データです。3月基準値は4月の費用計算に使用されます。 灰色のセルは入力不可です。部署計画ファイルを修正し「DB更新」を押してください。",
         "hc_v2_cc_label": "CCコード",
         "hc_v2_no_source": "ソースデータなし",
         "hc_v2_bus_frame": "バス情報 — 個別入力、12ヶ月共通",
@@ -1396,7 +1401,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "hc_loading_cc": "CC {cc} のデータを読み込み中...",
         "hc_load_error": "CC {cc} の読み込みに失敗: {error}",
         "hc_has_source_data": "会計年度 {fy} のソースデータ {count} 期分がDBにあります",
-        "hc_no_source_data": "会計年度 {fy} のソースデータがこのCCにはありません",
+        "hc_no_source_data": "このCCには会計年度 {fy} の人員データがありません。人員・時間計画表を配置し「DB更新」を押してください。",
+        "saved_manual_rows_title": "手入力の個別費用を引き継ぎますか？",
+        "saved_manual_rows_msg": "結果フォルダーの既存ファイルに、ユーザーが手入力した費用行（通常は黄色）があります。プログラムの計算値ではありません。\n\n{details}\n\nフォルダー: {folder}\n\n• はい: 新しい結果にコピーします。\n• いいえ: コピーしません。既存ファイルは事前にバックアップします。\n• キャンセル: 中止して確認します。",
+        "saved_manual_rows_item": "• CC {cc}: 金額のある行 {count} 行（{first}～{last} 行目）\n   ファイル: {file}、保存日時 {saved}",
+        "saved_manual_rows_backup_log": "使用しない個別費用のファイルをバックアップしました: {path}",
+        "saved_manual_rows_not_checked_log": "{count} CC を実行: 手入力の個別費用は確認せず引き継ぎます。元ファイル名は結果の CHI PHÍ RIÊNG 行に表示されます。",
         "btn_filter": "フィルター",
         "data_file_label": "データファイル: {path}",
         # Guide Search
@@ -2062,7 +2072,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_save": "Save",
         "btn_apply": "Apply",
         # Headcount editor V2 labels
-        "hc_v2_instruction": "12-month staff, worker, and total counts from department plans. Male/Female are supplemental. March baseline is used for April cost calculation.",
+        "hc_v2_instruction": "12-month staff, worker, and total counts from department plans. Male/Female are supplemental. March baseline is used for April cost calculation. Grey cells are locked: edit the department plan file, then click “Update Database”.",
         "hc_v2_cc_label": "CC Code",
         "hc_v2_no_source": "No source data",
         "hc_v2_bus_frame": "Bus Information — separate input, shared for 12 months",
@@ -2243,7 +2253,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "hc_loading_cc": "Loading data for CC {cc}...",
         "hc_load_error": "Failed to load CC {cc}: {error}",
         "hc_has_source_data": "Found {count} source periods for FY {fy} in the database",
-        "hc_no_source_data": "No source data for FY {fy} for this CC",
+        "hc_no_source_data": "No FY {fy} staffing for this CC. Add its 人員・時間計画表 file, then click “Update Database”.",
+        "saved_manual_rows_title": "Keep hand-typed special costs?",
+        "saved_manual_rows_msg": "An older file in the output folder contains cost rows typed by a user (usually yellow). The program did not calculate them.\n\n{details}\n\nFolder: {folder}\n\n• Yes: copy these rows into the new result.\n• No: leave them out. The old file is backed up first.\n• Cancel: stop and check.",
+        "saved_manual_rows_item": "• CC {cc}: {count} rows with amounts (rows {first}–{last})\n   File: {file}, saved {saved}",
+        "saved_manual_rows_backup_log": "Backed up the file whose special costs were not used: {path}",
+        "saved_manual_rows_not_checked_log": "Running {count} cost centers: hand-typed special costs are kept without asking. The source file is named on the CHI PHÍ RIÊNG row of each result.",
         "btn_filter": "Filter",
         "data_file_label": "Data file: {path}",
         # Guide Search
