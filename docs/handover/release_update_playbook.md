@@ -199,6 +199,33 @@ lỗi hoặc cung cấp Setup đã kiểm tra để cài thủ công.
 - **Tương thích ngược với client `<= 0.1.10`:** `latest.json` luôn giữ đúng **7 trường gốc** (`schema`, `channel`, `version`, `package`, `sha256`, `size`, `notes`). Metadata của `.mpdelta` được ghi vào tệp sidecar `deltas.json` gắn chặt `version`, `full_package` và `full_sha256` (publish `.mpdelta` → `.mpupdate` → `deltas.json` → `latest.json` sau cùng).
 - Client `>= 0.1.11` tự ưu tiên `.mpdelta`, dựng `apps/<version>` bằng NTFS hardlink (`os.link`, fallback `shutil.copy2`), `unlink` trước khi giải nén tệp đổi, kiểm tra SHA-256 toàn cây **1 lần** trong `.staging`, dùng mutex theo `install_root`, và tự động fallback sang `.mpupdate` đầy đủ nếu gói delta không áp dụng được.
 
+## Bài học: cập nhật hỏng dù gói trên LAN đúng (2026-12-29)
+
+**Hiện tượng.** Khi lên `0.1.18`, một máy báo "Tệp cập nhật không hợp lệ, bị thay
+đổi hoặc không dành cho phiên bản này". Gói trên LAN đúng hash và các đường
+`0.1.14`, `0.1.15`, `0.1.16`, `0.1.17` lên `0.1.18` đều đạt trên bản cài sạch.
+
+**Lỗi đã tái hiện.** Client `<= 0.1.18` từ chối cài nếu còn `apps/<version mới>`
+hoặc `backups/before-<version mới>` của lần trước. Dấu vết này xuất hiện khi đóng
+cửa sổ hoặc tắt máy giữa chừng, khi health-check quá 60 giây, hoặc khi mở hai
+cửa sổ cùng cập nhật. Delta và gói đầy đủ đều vướng cùng một chỗ nên bấm lại bao
+nhiêu lần cũng hỏng, còn hộp lỗi chung che mất lý do thật.
+
+**Vì sao lọt.** Chỉ thử cập nhật trên bản cài sạch, chưa thử trên máy có dấu vết
+của lần cập nhật dở.
+
+**Quy tắc giữ lại:**
+
+1. Bước cập nhật phải chạy lại được: thay phần còn dở, không coi nó là lỗi. Không
+   ghi đè hoặc xóa bản sao lưu cũ; tạo `before-<version>-2`.
+2. Bỏ một thư mục version bằng cách đổi tên trước rồi mới xóa; không xóa tại chỗ.
+3. Hộp lỗi và `logs/mpmanager.log` phải có lý do thật.
+4. Không bỏ test `tests/test_update_recovery.py`. Trước khi publish, thử thêm hai
+   tình huống có sẵn `apps/<version mới>` và `backups/before-<version mới>`, và
+   thử đủ mọi delta sẽ publish, không chỉ một delta.
+5. Bản sửa chỉ có tác dụng từ version chứa nó: client cũ vẫn dùng trình cập nhật
+   cũ. Máy đang kẹt thì chạy Setup bản mới nhất, hoặc chờ version kế tiếp.
+
 ## Checklist bàn giao cho Agent
 
 - Đã đọc `AGENTS.md` và toàn bộ playbook này.

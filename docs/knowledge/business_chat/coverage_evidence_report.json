@@ -5,10 +5,10 @@
   "citation_metadata_status": "CITATION_METADATA_COMPLETE",
   "semantic_coverage_status": "SEMANTIC_COVERAGE_COMPLETE",
   "metrics": {
-    "total_inventory_items": 483,
+    "total_inventory_items": 484,
     "covered_items": 194,
     "reference_with_caveat_items": 12,
-    "technical_excluded_items": 228,
+    "technical_excluded_items": 229,
     "historical_excluded_items": 49,
     "needs_owner_review_items": 0,
     "searchable_items": 206,

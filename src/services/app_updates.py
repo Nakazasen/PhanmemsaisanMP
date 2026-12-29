@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,6 +42,9 @@ LOGGER = logging.getLogger(__name__)
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 DELTA_META_FILENAME = "delta_meta.json"
 DELTA_META_SCHEMA = 1
+# The first start of a new version is slow while antivirus scans thousands of files.
+HEALTH_CHECK_TIMEOUT_SECONDS = 180
+_REPLACE_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0)
 _IN_PROCESS_UPDATE_LOCK = threading.Lock()
 _IN_PROCESS_ACTIVE_KEYS: set[str] = set()
 
@@ -53,6 +57,47 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+
+
+def _replace_directory(source: Path, destination: Path) -> None:
+    """Rename a directory, waiting out short locks held by antivirus scanners."""
+    for delay in (*_REPLACE_RETRY_DELAYS, None):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _discard_version_dir(root: Path, version_dir: Path) -> None:
+    """Remove a version that never became active, without leaving a partial folder.
+
+    Renaming first is all-or-nothing. Deleting in place could stop halfway on a
+    locked file, and that remainder used to block every later update.
+    """
+    if not version_dir.exists():
+        return
+    staging = root / ".staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    trash = Path(tempfile.mkdtemp(prefix="stale-", dir=staging)) / version_dir.name
+    try:
+        _replace_directory(version_dir, trash)
+    except OSError as exc:
+        shutil.rmtree(trash.parent, ignore_errors=True)
+        raise ApplicationUpdateError(
+            f"Thư mục {version_dir} của lần cập nhật trước đang bị chương trình khác giữ. "
+            "Hãy đóng hết cửa sổ MP2027 rồi cập nhật lại."
+        ) from exc
+    shutil.rmtree(trash.parent, ignore_errors=True)
+
+
+def _clear_staging(root: Path) -> None:
+    """Drop unfinished work of earlier runs; the caller must hold the update mutex."""
+    for pattern in ("app-*", "stale-*"):
+        for leftover in (root / ".staging").glob(pattern):
+            shutil.rmtree(leftover, ignore_errors=True)
 
 
 @contextmanager
@@ -306,7 +351,9 @@ def stage_application_update(
     )
     destination = root / "apps" / manifest["version"]
     if destination.exists():
-        raise ApplicationUpdateError(f"Phiên bản ứng dụng đã được chuẩn bị trước đó: {manifest['version']}")
+        # An active version is handled by the caller, so this one was interrupted.
+        LOGGER.warning("Replacing leftover of an unfinished update: %s", destination)
+        _discard_version_dir(root, destination)
     staging_parent = root / ".staging"
     staging_parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="app-", dir=staging_parent))
@@ -341,7 +388,7 @@ def stage_application_update(
             safe_extract_zip(update_path, staging, artifact_kind="application")
         verify_manifest_files(manifest, staging, reject_extra_files=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(staging, destination)
+        _replace_directory(staging, destination)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -368,10 +415,16 @@ def run_staged_health(
             check=True,
             cwd=str(version),
             env=env,
-            timeout=60,
+            timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as exc:
+        raise ApplicationUpdateError(
+            f"Phiên bản đang chuẩn bị không vượt qua kiểm tra tình trạng: quá {HEALTH_CHECK_TIMEOUT_SECONDS} giây chưa xong"
+        ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ApplicationUpdateError("Phiên bản đang chuẩn bị không vượt qua kiểm tra tình trạng") from exc
+        raise ApplicationUpdateError(
+            f"Phiên bản đang chuẩn bị không vượt qua kiểm tra tình trạng: {exc}"
+        ) from exc
 
 
 def backup_runtime_databases(
@@ -381,9 +434,12 @@ def backup_runtime_databases(
     target_version: str,
 ) -> Path:
     source = Path(runtime_root).resolve()
-    destination = Path(backup_root).resolve() / f"before-{target_version}"
-    if destination.exists():
-        raise ApplicationUpdateError(f"Bản sao lưu trước cập nhật đã tồn tại: {destination}")
+    # Never overwrite an earlier backup, and never let one block the update.
+    base = Path(backup_root).resolve() / f"before-{target_version}"
+    destination, attempt = base, 2
+    while destination.exists():
+        destination = base.with_name(f"{base.name}-{attempt}")
+        attempt += 1
     candidates = sorted(
         path for path in source.rglob("*")
         if path.is_file() and path.suffix.casefold() in {".db", ".sqlite", ".sqlite3"}
@@ -482,6 +538,18 @@ def rollback_activation(app_root: str | os.PathLike[str]) -> dict[str, Any]:
     return previous
 
 
+def _already_activated_state(root: Path, version: str) -> dict[str, Any] | None:
+    """Return the pointer when another window has already activated ``version``."""
+    try:
+        state = _read_json(root / "current.json")
+        if state.get("version") == version:
+            resolve_current_entrypoint(root)
+            return state
+    except ApplicationUpdateError:
+        LOGGER.info("Active version is not usable; installing again", exc_info=True)
+    return None
+
+
 def install_runtime_application_update(
     update_path: str | os.PathLike[str],
     app_root: str | os.PathLike[str],
@@ -513,6 +581,16 @@ def install_runtime_application_update(
     with _acquire_install_root_mutex(root):
         staged: Path | None = None
         try:
+            manifest = inspect_update_package(
+                update_path,
+                current_app_version=current_version,
+                current_database_schema=current_database_schema,
+                app_root=root,
+            )
+            active = _already_activated_state(root, manifest["version"])
+            if active is not None:
+                return active
+            _clear_staging(root)
             staged = stage_application_update(
                 update_path,
                 root,
@@ -527,14 +605,16 @@ def install_runtime_application_update(
                 health_runner=health_runner,
                 verify_files=False,
             )
-        except ApplicationUpdateError:
-            if staged is not None:
-                shutil.rmtree(staged, ignore_errors=True)
-            raise
         except Exception as exc:
             if staged is not None:
-                shutil.rmtree(staged, ignore_errors=True)
-            raise ApplicationUpdateError("Cập nhật ứng dụng không thành công") from exc
+                try:
+                    _discard_version_dir(root, staged)
+                except ApplicationUpdateError:
+                    # The next attempt replaces it; report the original failure.
+                    LOGGER.warning("Could not remove %s", staged, exc_info=True)
+            if isinstance(exc, ApplicationUpdateError):
+                raise
+            raise ApplicationUpdateError(f"Cập nhật ứng dụng không thành công: {exc}") from exc
 
 
 def resolve_current_entrypoint(app_root: str | os.PathLike[str]) -> Path:

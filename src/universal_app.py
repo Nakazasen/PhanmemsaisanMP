@@ -712,6 +712,7 @@ class MPManagerApp(
 
     def __init__(self, root: tk.Tk):
         self.root = root
+        self.root.protocol("WM_DELETE_WINDOW", self._on_main_window_close)
         try:
             from src.ui.operations_assistant import apply_modern_window_style
             apply_modern_window_style(self.root)
@@ -2164,6 +2165,7 @@ class MPManagerApp(
                     fallback = fallback_fn() if callable(fallback_fn) else None
                     if not getattr(active_candidate, "is_delta", False) or fallback is None:
                         raise
+                    LOGGER.warning("Delta update failed; trying the full package", exc_info=True)
                     self._run_on_ui_thread(
                         self.log,
                         f"Gói delta không áp dụng được ({_friendly_error_message(delta_exc)}); "
@@ -2270,13 +2272,22 @@ class MPManagerApp(
         else:
             self.log(t("update_deferred_log", version=candidate.version))
 
+    def _on_main_window_close(self):
+        """Closing mid-update kills the worker thread and leaves a partial version."""
+        if getattr(self, "_application_update_running", False) and not messagebox.askyesno(
+            t("update_found_title"), t("update_running_close_prompt"), default="no", icon="warning"
+        ):
+            return
+        self.root.destroy()
+
     def _finish_application_update(self, state, error):
         self._application_update_running = False
         if error is not None:
             self.log(t("update_app_failed", error=error))
+            LOGGER.error("Application update failed", exc_info=error)
             messagebox.showerror(
                 t("update_failed_title"),
-                t("update_failed_msg"),
+                t("update_failed_msg", reason=str(error)),
             )
             return
         version = state.get("version", t("update_version_latest_word")) if isinstance(state, dict) else t("update_version_latest_word")

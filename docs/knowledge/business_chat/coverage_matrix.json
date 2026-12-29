@@ -7217,7 +7217,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "# Phát hành và cập nhật MP2027 Manager",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7231,7 +7231,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Định nghĩa yêu cầu và phạm vi được phép",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7245,7 +7245,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Nguồn phát hành và ranh giới tin cậy",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7259,7 +7259,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Quy tắc chọn version hiện hành",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7273,7 +7273,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Quy tắc chống ghi đè artifact",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7287,7 +7287,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Chuẩn bị bắt buộc",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7301,7 +7301,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Compiler Inno Setup đã xác minh",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7315,7 +7315,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Luồng Setup nền tảng",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7329,7 +7329,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Luồng auto-update đầy đủ",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7343,7 +7343,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Điều kiện phải dừng",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7357,7 +7357,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Rollback",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7371,7 +7371,7 @@
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
       "source_section": "## Cập nhật vi phân (Delta Update `.mpdelta` từ `0.1.11+`)",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7381,11 +7381,11 @@
     },
     {
       "item_id": "cov_item_441",
-      "business_item": "## Checklist bàn giao cho Agent",
+      "business_item": "## Bài học: cập nhật hỏng dù gói trên LAN đúng (2026-12-29)",
       "source_id": "",
       "source_path": "docs/handover/release_update_playbook.md",
-      "source_section": "## Checklist bàn giao cho Agent",
-      "source_sha256": "c0e434c6a0eac2c63c8a5e01ae7246283bef52774684a1ff13389b93536b36f7",
+      "source_section": "## Bài học: cập nhật hỏng dù gói trên LAN đúng (2026-12-29)",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
       "status": "technical_excluded",
       "curated_topic_id": null,
       "mapped_chunks": [],
@@ -7395,6 +7395,20 @@
     },
     {
       "item_id": "cov_item_442",
+      "business_item": "## Checklist bàn giao cho Agent",
+      "source_id": "",
+      "source_path": "docs/handover/release_update_playbook.md",
+      "source_section": "## Checklist bàn giao cho Agent",
+      "source_sha256": "5d2488ffecc2a34bf7251c04ee0212dc7f65a4dabcd1bb8066d2e0084e029dd1",
+      "status": "technical_excluded",
+      "curated_topic_id": null,
+      "mapped_chunks": [],
+      "test_cases": [],
+      "error_code": "",
+      "reason": "Sổ tay quy trình đóng gói và phát hành phần mềm."
+    },
+    {
+      "item_id": "cov_item_443",
       "business_item": "# Chiến lược test và các profile phát hành MP2027",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7408,7 +7422,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_443",
+      "item_id": "cov_item_444",
       "business_item": "## Danh mục hiện tại",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7422,7 +7436,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_444",
+      "item_id": "cov_item_445",
       "business_item": "## Các profile test",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7436,7 +7450,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_445",
+      "item_id": "cov_item_446",
       "business_item": "## Chính sách phân loại test",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7450,7 +7464,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_446",
+      "item_id": "cov_item_447",
       "business_item": "## Kỳ vọng hồi quy cố định",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7464,7 +7478,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_447",
+      "item_id": "cov_item_448",
       "business_item": "## Ma trận đặc trưng hóa quy tắc nghiệp vụ",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7478,7 +7492,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_448",
+      "item_id": "cov_item_449",
       "business_item": "## Kỷ luật hiệu năng",
       "source_id": "",
       "source_path": "docs/handover/test_strategy_and_profiles.md",
@@ -7492,7 +7506,7 @@
       "reason": "Chiến lược và hồ sơ kiểm thử tự động."
     },
     {
-      "item_id": "cov_item_449",
+      "item_id": "cov_item_450",
       "business_item": "# MP2027 Manager 0.1.1 — nền tảng cập nhật không dùng khóa",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.1.md",
@@ -7506,7 +7520,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.1."
     },
     {
-      "item_id": "cov_item_450",
+      "item_id": "cov_item_451",
       "business_item": "## Thay đổi chính",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.1.md",
@@ -7520,7 +7534,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.1."
     },
     {
-      "item_id": "cov_item_451",
+      "item_id": "cov_item_452",
       "business_item": "## Artifact đã kiểm tra",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.1.md",
@@ -7534,7 +7548,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.1."
     },
     {
-      "item_id": "cov_item_452",
+      "item_id": "cov_item_453",
       "business_item": "## Kiểm tra mã nguồn",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.1.md",
@@ -7548,7 +7562,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.1."
     },
     {
-      "item_id": "cov_item_453",
+      "item_id": "cov_item_454",
       "business_item": "# MP2027 Manager 0.1.2",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.2.md",
@@ -7562,7 +7576,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.2."
     },
     {
-      "item_id": "cov_item_454",
+      "item_id": "cov_item_455",
       "business_item": "## Thay đổi chính",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.2.md",
@@ -7576,7 +7590,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.2."
     },
     {
-      "item_id": "cov_item_455",
+      "item_id": "cov_item_456",
       "business_item": "## Phạm vi cập nhật",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.2.md",
@@ -7590,7 +7604,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.2."
     },
     {
-      "item_id": "cov_item_456",
+      "item_id": "cov_item_457",
       "business_item": "## Kiểm tra và artifact",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.2.md",
@@ -7604,7 +7618,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.2."
     },
     {
-      "item_id": "cov_item_457",
+      "item_id": "cov_item_458",
       "business_item": "# MP2027 Manager 0.1.3",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.3.md",
@@ -7618,7 +7632,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.3."
     },
     {
-      "item_id": "cov_item_458",
+      "item_id": "cov_item_459",
       "business_item": "## Thay đổi chính",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.3.md",
@@ -7632,7 +7646,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.3."
     },
     {
-      "item_id": "cov_item_459",
+      "item_id": "cov_item_460",
       "business_item": "## Phạm vi cập nhật",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.3.md",
@@ -7646,7 +7660,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.3."
     },
     {
-      "item_id": "cov_item_460",
+      "item_id": "cov_item_461",
       "business_item": "## Kiểm tra và artifact",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.3.md",
@@ -7660,7 +7674,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.3."
     },
     {
-      "item_id": "cov_item_461",
+      "item_id": "cov_item_462",
       "business_item": "# MP2027 Manager 0.1.4",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.4.md",
@@ -7674,7 +7688,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.4."
     },
     {
-      "item_id": "cov_item_462",
+      "item_id": "cov_item_463",
       "business_item": "## Thay đổi chính",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.4.md",
@@ -7688,7 +7702,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.4."
     },
     {
-      "item_id": "cov_item_463",
+      "item_id": "cov_item_464",
       "business_item": "## Phạm vi cập nhật",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.4.md",
@@ -7702,7 +7716,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.4."
     },
     {
-      "item_id": "cov_item_464",
+      "item_id": "cov_item_465",
       "business_item": "## Kiểm tra và artifact",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.4.md",
@@ -7716,7 +7730,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.4."
     },
     {
-      "item_id": "cov_item_465",
+      "item_id": "cov_item_466",
       "business_item": "# MP2027 Manager 0.1.5",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.5.md",
@@ -7730,7 +7744,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.5."
     },
     {
-      "item_id": "cov_item_466",
+      "item_id": "cov_item_467",
       "business_item": "## Phạm vi",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.5.md",
@@ -7744,7 +7758,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.5."
     },
     {
-      "item_id": "cov_item_467",
+      "item_id": "cov_item_468",
       "business_item": "## Kiểm tra",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.5.md",
@@ -7758,7 +7772,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.5."
     },
     {
-      "item_id": "cov_item_468",
+      "item_id": "cov_item_469",
       "business_item": "## Artifact và đối chiếu LAN",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.5.md",
@@ -7772,7 +7786,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.5."
     },
     {
-      "item_id": "cov_item_469",
+      "item_id": "cov_item_470",
       "business_item": "# MP2027 Manager 0.1.6",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.6.md",
@@ -7786,7 +7800,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.6."
     },
     {
-      "item_id": "cov_item_470",
+      "item_id": "cov_item_471",
       "business_item": "## Phạm vi",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.6.md",
@@ -7800,7 +7814,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.6."
     },
     {
-      "item_id": "cov_item_471",
+      "item_id": "cov_item_472",
       "business_item": "## Kiểm tra trước build",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.6.md",
@@ -7814,7 +7828,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.6."
     },
     {
-      "item_id": "cov_item_472",
+      "item_id": "cov_item_473",
       "business_item": "## Build và health-check",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.6.md",
@@ -7828,7 +7842,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.6."
     },
     {
-      "item_id": "cov_item_473",
+      "item_id": "cov_item_474",
       "business_item": "## Artifact và đối chiếu LAN",
       "source_id": "",
       "source_path": "docs/handover/releases/0.1.6.md",
@@ -7842,7 +7856,7 @@
       "reason": "Ghi chú phát hành phiên bản 0.1.6."
     },
     {
-      "item_id": "cov_item_474",
+      "item_id": "cov_item_475",
       "business_item": "# Bản dịch tiếng Việt cho Inno Setup",
       "source_id": "",
       "source_path": "installer/languages/README.md",
@@ -7856,7 +7870,7 @@
       "reason": "Tệp bản dịch ngôn ngữ cho trình cài đặt Inno Setup."
     },
     {
-      "item_id": "cov_item_475",
+      "item_id": "cov_item_476",
       "business_item": "## Cập nhật an toàn",
       "source_id": "",
       "source_path": "installer/languages/README.md",
@@ -7870,7 +7884,7 @@
       "reason": "Tệp bản dịch ngôn ngữ cho trình cài đặt Inno Setup."
     },
     {
-      "item_id": "cov_item_476",
+      "item_id": "cov_item_477",
       "business_item": "# MP2027 Reference Outputs",
       "source_id": "",
       "source_path": "reference_outputs/README.md",
@@ -7884,7 +7898,7 @@
       "reason": "Quy định đối chiếu thư mục tệp mẫu kết quả tham chiếu."
     },
     {
-      "item_id": "cov_item_477",
+      "item_id": "cov_item_478",
       "business_item": "## Primary trusted reference",
       "source_id": "",
       "source_path": "reference_outputs/README.md",
@@ -7898,7 +7912,7 @@
       "reason": "Quy định đối chiếu thư mục tệp mẫu kết quả tham chiếu."
     },
     {
-      "item_id": "cov_item_478",
+      "item_id": "cov_item_479",
       "business_item": "## Secondary reference archive",
       "source_id": "",
       "source_path": "reference_outputs/README.md",
@@ -7912,7 +7926,7 @@
       "reason": "Quy định đối chiếu thư mục tệp mẫu kết quả tham chiếu."
     },
     {
-      "item_id": "cov_item_479",
+      "item_id": "cov_item_480",
       "business_item": "## Requirement source workbooks",
       "source_id": "",
       "source_path": "reference_outputs/README.md",
@@ -7926,7 +7940,7 @@
       "reason": "Quy định đối chiếu thư mục tệp mẫu kết quả tham chiếu."
     },
     {
-      "item_id": "cov_item_480",
+      "item_id": "cov_item_481",
       "business_item": "## Comparison rule",
       "source_id": "",
       "source_path": "reference_outputs/README.md",
@@ -7940,7 +7954,7 @@
       "reason": "Quy định đối chiếu thư mục tệp mẫu kết quả tham chiếu."
     },
     {
-      "item_id": "cov_item_481",
+      "item_id": "cov_item_482",
       "business_item": "ENTRY_BLOCKED_OUTPUT_FILE_LOCK",
       "source_id": "operations_knowledge_base",
       "source_path": "src/services/operations_knowledge.py",
@@ -7960,7 +7974,7 @@
       "reason": "Mô hình lỗi chuẩn hóa khi tệp đầu ra đang bị khóa."
     },
     {
-      "item_id": "cov_item_482",
+      "item_id": "cov_item_483",
       "business_item": "ENTRY_MISSING_STAFFING_BASELINE",
       "source_id": "operations_knowledge_base",
       "source_path": "src/services/operations_knowledge.py",
@@ -7980,7 +7994,7 @@
       "reason": "Mô hình lỗi chuẩn hóa khi thiếu nhân sự mốc ban đầu."
     },
     {
-      "item_id": "cov_item_483",
+      "item_id": "cov_item_484",
       "business_item": "ENTRY_PREFLIGHT_SOURCE_VALIDATION_FAILURE",
       "source_id": "operations_knowledge_base",
       "source_path": "src/services/operations_knowledge.py",
